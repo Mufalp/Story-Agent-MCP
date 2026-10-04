@@ -6,6 +6,7 @@ data/*.db
 data/*.db-*
 data/models/
 data/stories/
+data/projects/
 data/index/
 *.egg-info/
 *.sqlite
