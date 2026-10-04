@@ -1,0 +1,13 @@
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.venv/
+data/*.db
+data/*.db-*
+data/models/
+data/stories/
+data/index/
+*.egg-info/
+*.sqlite
+:memory:.ses
+.env

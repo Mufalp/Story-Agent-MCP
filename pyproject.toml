@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "story-agent"
+version = "0.1.0"
+description = "Deterministic application core for a story-writing learning project"
+requires-python = ">=3.11"
+dependencies = ["fastembed>=0.8,<0.9", "mcp==1.26.0"]
+
+[project.scripts]
+story-agent = "main:cli"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+packages = ["services"]
+py-modules = ["database", "main", "mcp_server", "models"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

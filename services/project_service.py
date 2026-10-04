@@ -1,0 +1,320 @@
+import os
+import re
+import sqlite3
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from database import Database
+
+from .story_service import StoryService
+from .workflow_service import StoryWorkspaceService
+
+
+MAX_PROJECTS = 100
+MAX_DISPLAY_NAME_CHARACTERS = 100
+PROJECT_ID_PATTERN = re.compile(r"story_[0-9a-f]{24}\Z")
+DATABASE_FILENAME_PATTERN = re.compile(r"story_[0-9a-f]{24}\.db\Z")
+
+
+REGISTRY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS story_projects (
+    project_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    database_filename TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS current_story_project (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    project_id TEXT NOT NULL,
+    selected_at TEXT NOT NULL,
+    FOREIGN KEY (project_id) REFERENCES story_projects(project_id) ON DELETE RESTRICT
+);
+"""
+
+
+class ProjectRegistryError(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True, slots=True)
+class StoryProject:
+    project_id: str
+    display_name: str
+    database_filename: str
+    created_at: datetime
+    updated_at: datetime
+
+
+def _now_text() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class ProjectRegistry:
+    """Safely maps generated project IDs to isolated story databases."""
+
+    def __init__(self, root: str | Path) -> None:
+        self.root = Path(root).resolve()
+        self.stories_directory = self.root / "stories"
+        self.registry_path = self.root / "project_registry.db"
+        self._initialize()
+
+    def _initialize(self) -> None:
+        self.stories_directory.mkdir(parents=True, exist_ok=True)
+        with self._connect() as connection:
+            connection.executescript(REGISTRY_SCHEMA)
+
+    def create_project(self, display_name: str) -> dict[str, object]:
+        cleaned_name = self._display_name(display_name)
+        timestamp = _now_text()
+        created_path: Path | None = None
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute(
+                "SELECT 1 FROM story_projects WHERE display_name = ? COLLATE NOCASE",
+                (cleaned_name,),
+            ).fetchone():
+                raise ProjectRegistryError(
+                    "project_name_exists",
+                    f"A story project named '{cleaned_name}' already exists.",
+                )
+
+            for _ in range(10):
+                project_id = f"story_{uuid.uuid4().hex[:24]}"
+                filename = f"{project_id}.db"
+                path = self._safe_database_path(filename)
+                try:
+                    descriptor = os.open(
+                        path,
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                        0o600,
+                    )
+                except FileExistsError:
+                    continue
+                os.close(descriptor)
+                created_path = path
+                break
+            else:
+                raise ProjectRegistryError(
+                    "project_id_generation_failed",
+                    "A unique internal project identifier could not be generated.",
+                )
+
+            try:
+                Database(created_path).initialize()
+                connection.execute(
+                    """INSERT INTO story_projects
+                       (project_id, display_name, database_filename, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (project_id, cleaned_name, filename, timestamp, timestamp),
+                )
+                connection.execute(
+                    """INSERT INTO current_story_project (id, project_id, selected_at)
+                       VALUES (1, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET
+                           project_id = excluded.project_id,
+                           selected_at = excluded.selected_at""",
+                    (project_id, timestamp),
+                )
+            except Exception:
+                if created_path is not None:
+                    created_path.unlink(missing_ok=True)
+                raise
+
+        project = self.get_project(project_id)
+        return self._public_project(project, selected=True)
+
+    def select_project(self, project_id: str) -> dict[str, object]:
+        cleaned_id = self._project_id(project_id)
+        timestamp = _now_text()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM story_projects WHERE project_id = ?", (cleaned_id,)
+            ).fetchone()
+            if row is None:
+                raise ProjectRegistryError(
+                    "project_not_found",
+                    f"Story project '{cleaned_id}' is not registered.",
+                )
+            project = self._project(row)
+            path = self._safe_database_path(project.database_filename)
+            if not path.is_file():
+                raise ProjectRegistryError(
+                    "project_database_missing",
+                    "The registered story project database is unavailable.",
+                )
+            connection.execute(
+                """INSERT INTO current_story_project (id, project_id, selected_at)
+                   VALUES (1, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                       project_id = excluded.project_id,
+                       selected_at = excluded.selected_at""",
+                (cleaned_id, timestamp),
+            )
+        return self._public_project(project, selected=True)
+
+    def list_projects(self) -> dict[str, object]:
+        with self._connect() as connection:
+            selected_id = self._selected_id(connection)
+            total = int(
+                connection.execute("SELECT COUNT(*) FROM story_projects").fetchone()[0]
+            )
+            rows = connection.execute(
+                """SELECT * FROM story_projects
+                   ORDER BY updated_at DESC, project_id
+                   LIMIT ?""",
+                (MAX_PROJECTS,),
+            ).fetchall()
+        projects = [
+            self._public_project(
+                self._project(row), selected=row["project_id"] == selected_id
+            )
+            for row in rows
+        ]
+        return {
+            "projects": projects,
+            "count": len(projects),
+            "total_count": total,
+            "truncated": total > len(projects),
+            "selected_project_id": selected_id,
+        }
+
+    def current_project(self) -> dict[str, object]:
+        with self._connect() as connection:
+            selected_id = self._selected_id(connection)
+            if selected_id is None:
+                return {"selected": False, "project": None}
+            row = connection.execute(
+                "SELECT * FROM story_projects WHERE project_id = ?", (selected_id,)
+            ).fetchone()
+        if row is None:
+            return {"selected": False, "project": None}
+        return {
+            "selected": True,
+            "project": self._public_project(self._project(row), selected=True),
+        }
+
+    def current_database_path(self) -> Path | None:
+        with self._connect() as connection:
+            selected_id = self._selected_id(connection)
+            if selected_id is None:
+                return None
+            row = connection.execute(
+                "SELECT database_filename FROM story_projects WHERE project_id = ?",
+                (selected_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        path = self._safe_database_path(str(row["database_filename"]))
+        if not path.is_file():
+            raise ProjectRegistryError(
+                "project_database_missing",
+                "The selected story project database is unavailable.",
+            )
+        return path
+
+    def get_project(self, project_id: str) -> StoryProject:
+        cleaned_id = self._project_id(project_id)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM story_projects WHERE project_id = ?", (cleaned_id,)
+            ).fetchone()
+        if row is None:
+            raise ProjectRegistryError(
+                "project_not_found",
+                f"Story project '{cleaned_id}' is not registered.",
+            )
+        return self._project(row)
+
+    def _public_project(
+        self, project: StoryProject, *, selected: bool
+    ) -> dict[str, object]:
+        path = self._safe_database_path(project.database_filename)
+        metadata = None
+        if path.is_file():
+            story_service = StoryService(Database(path))
+            metadata = StoryWorkspaceService(story_service).get_metadata()
+        return {
+            "project_id": project.project_id,
+            "display_name": project.display_name,
+            "initialized": metadata is not None,
+            "story_title": metadata.title if metadata is not None else None,
+            "selected": selected,
+            "created_at": project.created_at.isoformat(),
+            "updated_at": project.updated_at.isoformat(),
+        }
+
+    def _safe_database_path(self, filename: str) -> Path:
+        if not DATABASE_FILENAME_PATTERN.fullmatch(filename):
+            raise ProjectRegistryError(
+                "invalid_project_registry",
+                "The project registry contains an invalid database identifier.",
+            )
+        path = (self.stories_directory / filename).resolve()
+        if path.parent != self.stories_directory.resolve():
+            raise ProjectRegistryError(
+                "invalid_project_registry",
+                "The project database identifier escapes the managed directory.",
+            )
+        return path
+
+    @staticmethod
+    def _display_name(display_name: str) -> str:
+        if not isinstance(display_name, str):
+            raise ProjectRegistryError(
+                "invalid_display_name", "display_name must be a string."
+            )
+        cleaned = display_name.strip()
+        if not cleaned:
+            raise ProjectRegistryError(
+                "invalid_display_name", "display_name must not be empty."
+            )
+        if len(cleaned) > MAX_DISPLAY_NAME_CHARACTERS:
+            raise ProjectRegistryError(
+                "invalid_display_name",
+                f"display_name must not exceed {MAX_DISPLAY_NAME_CHARACTERS} characters.",
+            )
+        if any(ord(character) < 32 for character in cleaned):
+            raise ProjectRegistryError(
+                "invalid_display_name",
+                "display_name must not contain control characters.",
+            )
+        return cleaned
+
+    @staticmethod
+    def _project_id(project_id: str) -> str:
+        if not isinstance(project_id, str) or not PROJECT_ID_PATTERN.fullmatch(project_id):
+            raise ProjectRegistryError(
+                "invalid_project_id",
+                "project_id is not a valid generated story project identifier.",
+            )
+        return project_id
+
+    @staticmethod
+    def _selected_id(connection: sqlite3.Connection) -> str | None:
+        row = connection.execute(
+            "SELECT project_id FROM current_story_project WHERE id = 1"
+        ).fetchone()
+        return str(row["project_id"]) if row is not None else None
+
+    @staticmethod
+    def _project(row: sqlite3.Row) -> StoryProject:
+        return StoryProject(
+            project_id=row["project_id"],
+            display_name=row["display_name"],
+            database_filename=row["database_filename"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.registry_path)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        return connection
