@@ -77,6 +77,7 @@ class DraftChapter:
     title: str
     content: str
     summary_so_far: str
+    revision: int
     status: str
     canonical_chapter_id: int | None
     created_at: datetime

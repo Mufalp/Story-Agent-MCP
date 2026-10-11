@@ -19,9 +19,13 @@ reasoning. The server does not call an LLM.
   optional facts, lore, and an opening event
 - Canonical characters, facts, relationships, chapters, events, and lore
 - Persistent chapter drafts and automatic chunk-by-chunk saves
+- Revision-checked, user-initiated draft rewriting
 - Proposed canon changes kept separate until explicit review
 - Deterministic continuity validation against established canon
 - Atomic chapter commit with accepted story changes
+- Recoverable canonical chapter commits and explicit undo
+- Monotonic per-story canon revisions and compact commit receipts
+- Confirmed project deletion without arbitrary filesystem access
 - Bounded scene-context gathering for long writing sessions
 - Local semantic search over chapters, lore, events, and character facts
 - MCP tools, resources, and reusable workflow prompts
@@ -156,6 +160,11 @@ Selection is stored in `project_registry.db`, so it survives restarts. Clients
 using the same `STORY_AGENT_PROJECTS_DIR` share the registry, current selection,
 and canonical data.
 
+Deleting a project requires its generated ID and an exact display-name
+confirmation. A selected project also requires an explicit selected-deletion
+flag; successful deletion clears selection instead of silently choosing another
+story.
+
 ### Write a long chapter
 
 ```text
@@ -199,6 +208,56 @@ The intended flow is:
 
 A commit rolls back on failure. It cannot proceed until continuity is reviewed
 and every pending change has an explicit decision.
+
+Every successful commit returns and persists a compact receipt containing the
+new canon revision, chapter summary, commit/version IDs, and the accepted
+events, facts, relationship changes, lore, and new characters that were
+actually applied. The receipt never duplicates the complete chapter.
+
+### Rewrite an active draft
+
+A rewrite is performed only when the user explicitly requests one. The client
+reads the current draft and its revision, produces revised text, then calls
+`replace_current_draft`. If another autosave changed the draft meanwhile, the
+stale revision is rejected instead of overwriting newer work.
+
+Replacement changes only draft content and its optional summary. It does not
+modify or commit canon. Existing pending proposals are retained and reported
+for re-review because rewritten prose may no longer support them.
+
+### Undo a chapter commit
+
+Every successful `commit_draft` stores a canonical snapshot from immediately
+before that commit. To undo, the client first calls `get_story_versions`, shows
+or resolves the latest version, and calls `undo_last_commit` with that expected
+version ID after explicit user intent.
+
+Undo restores the complete structured canon transactionally. Draft state is
+separate and is not restored. Derived semantic chunks are removed, ensuring
+rolled-back content cannot appear in search; rebuild the semantic index before
+using semantic retrieval again.
+
+An undone receipt remains in SQLite as historical audit metadata but is marked
+inactive with its undo revision and timestamp. `get_recent_canon_changes`
+returns only active receipts, so an undone commit never appears to be current.
+
+## Canon revisions and commit receipts
+
+Each story database has a monotonic `canon_revision`. Canonical domain
+transactions advance it exactly once; draft autosaves, rewrites, proposal
+storage, and read operations do not. Undo also advances the revision because it
+creates a new, intentionally restored canonical state rather than moving the
+counter backward.
+
+Commit receipts are deterministic audit and retrieval aids generated from
+already-approved structured proposals and their actual write outcomes. They
+are not model memory and are not an alternative source of truth. Exact
+characters, relationships, timeline events, lore, and chapters must still be
+read from their canonical tables.
+
+At the beginning of a new session, an MCP client can call
+`get_recent_canon_changes` to recover a bounded view of recent durable changes
+without rereading full chapters.
 
 ## Canon versus drafts
 
@@ -269,8 +328,9 @@ The index is derived and can always be rebuilt from canonical SQLite state:
 | `create_story_project` | Create an isolated empty project and select it. |
 | `select_story_project` | Switch explicitly to a registered project ID. |
 | `get_current_story_project` | Report selection and initialization state. |
+| `delete_story_project` | Permanently delete a confirmed registered project. |
 
-There is no project-delete tool and no path-based selection.
+There is no path-based project selection or generic file-delete tool.
 
 ### Canonical read and validation tools
 
@@ -297,9 +357,13 @@ There is no project-delete tool and no path-based selection.
 | `get_draft_segment` | Read one bounded part of the full draft. |
 | `save_draft` | Create or replace an in-progress draft. |
 | `append_to_draft` | Append a chunk and autosave it. |
+| `replace_current_draft` | Replace draft text with optimistic revision checking. |
 | `save_pending_draft_changes` | Store proposed durable changes outside canon. |
 | `mark_draft_ready` | Mark the active draft ready for commit. |
 | `commit_draft` | Atomically promote the chapter and accepted changes. |
+| `get_story_versions` | List bounded canonical commit-version metadata. |
+| `get_recent_canon_changes` | Read recent active compact commit receipts. |
+| `undo_last_commit` | Restore canon to before the latest commit. |
 
 Pending change types are `new_character`, `character_fact`, `relationship`,
 `lore`, and `event`. Each requires a short evidence excerpt.
@@ -362,6 +426,7 @@ is managed through MCP, not these direct CLI paths.
 .venv/bin/story-agent --database data/my-story.db init
 
 .venv/bin/story-agent --database data/my-story.db status
+.venv/bin/story-agent --database data/my-story.db schema-status
 .venv/bin/story-agent --database data/my-story.db draft
 .venv/bin/story-agent --database data/my-story.db \
   draft --start 0 --max-characters 4000
@@ -442,6 +507,52 @@ commands are in [docs/mcp-clients.md](docs/mcp-clients.md).
 
 ## Tests
 
+### Synthetic scale fixtures
+
+The developer-only generator creates a **new**, clearly marked test project in
+the configured project registry. It never overwrites an existing project and
+needs no LLM, API key, or network access:
+
+```bash
+.venv/bin/python -m tools.generate_test_story --project-name scale-100 \
+  --chapters 100 --characters 30 --facts-per-character 10 \
+  --events-per-chapter 3 --relationships 75 --lore 50 \
+  --words-per-chapter 2500 --seed 42
+```
+
+Use `--with-active-draft` to leave an uncommitted next chapter. `--build-index`
+uses the normal semantic-index rebuild path and requires the embedding model to
+be cached locally; it never downloads a model. The output reports the project
+ID, counts, seed, and index state. Configuration has per-field and total-size
+limits (`--help` lists the arguments). The generator uses production domain
+writes to make a canonical end-state fixture; it deliberately does not simulate
+chapter-by-chapter commit receipts or undo history. Use the existing commit
+workflow tests for those behaviors.
+
+### Backend benchmarks
+
+Run the offline benchmark against disposable generated projects, or a temporary
+SQLite copy of an existing registered synthetic project:
+
+```bash
+.venv/bin/python -m tools.benchmark_story_agent --preset all \
+  --iterations 7 --warmup 2 --json benchmark-results.json
+.venv/bin/python -m tools.benchmark_story_agent --project-id story_... \
+  --compare benchmark-results.json
+```
+
+Presets contain 5, 50, and 120 chapters. The harness uses the locally cached
+FastEmbed model and never downloads one. The report gives median, mean, min,
+max, and p95 milliseconds; JSON also retains every sample. `--json` creates a
+new file and refuses to overwrite one. Optional `--warn-ms OPERATION=MS` and
+`--warn-percent PERCENT` annotate results without failing the benchmark.
+Preparation and project cloning are excluded from measured operation times.
+"Cold" means the first call in the current process; OS file caches are not
+flushed. The adapter measurements invoke Python MCP adapter helpers, not the
+stdio transport, so they should not be read as full client round-trip latency.
+Draft and commit tests run only on temporary copies; every measured commit is
+undone on its own copy. Ordinary story projects are rejected by `--project-id`.
+
 Run service/application and MCP transport tests separately:
 
 ```bash
@@ -455,14 +566,34 @@ project isolation, persistent selection, and MCP transport discovery.
 
 ## Data safety
 
+Story databases record their schema version with SQLite `PRAGMA user_version`.
+New databases start at the current version. Existing, recognized story-agent
+databases migrate in order when selected or opened; listing projects only
+inspects their versions and does not migrate them. Before migration, the server
+creates a `.schema-vN.*.bak` SQLite backup beside the story database. A failed
+migration rolls back without advancing the version. Databases from a newer
+story-agent version are refused, never downgraded.
+
+The optional `schema-status` CLI command reports the database version, the
+application version, and whether migration is needed without changing the
+database. Semantic vectors are derived data: migrations that change their
+layout invalidate the index, which can be rebuilt with `search-index-rebuild`.
+Story undo restores canonical content, not the database schema, so it cannot
+reverse a schema migration.
+
 - Project filenames use random internal IDs, not user input.
 - Selection accepts only registered, validated project IDs.
 - MCP responses do not expose full internal database paths.
 - Duplicate display names are rejected case-insensitively.
 - Project creation never overwrites an existing database.
+- Project deletion requires ID, display-name confirmation, and extra intent for
+  the selected project.
 - Story initialization and chapter commit are transactional.
+- Canonical undo validates the expected latest version and restores atomically.
+- Failed commits create neither a receipt nor a revision increment.
+- Draft replacement rejects stale revisions.
 - Reads, resources, prompts, validation, and search do not mutate canon.
-- No delete-project, delete-all, raw SQL, automatic persistence, or automatic
+- No delete-all, raw SQL, automatic canon persistence, or automatic draft
   rewrite interface exists.
 
 Back up `STORY_AGENT_PROJECTS_DIR` to preserve managed stories. For an unmanaged
@@ -525,9 +656,9 @@ story-agent/
 
 The project intentionally has no hidden/server-side LLM, paid embedding API,
 GUI, automatic planning, automatic draft rewriting, automatic canon promotion,
-raw filesystem/SQL access, project deletion, destructive reset, or autonomous
-background behavior. Structured canon remains authoritative; embeddings only
-support retrieval.
+raw filesystem/SQL access, destructive reset, or autonomous background
+behavior. Structured canon remains authoritative; embeddings only support
+retrieval.
 
 ## License
 

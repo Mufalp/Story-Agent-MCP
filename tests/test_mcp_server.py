@@ -8,10 +8,13 @@ from mcp_server import (
     add_lore_entry_result,
     add_story_event_result,
     create_character_result,
+    delete_story_project_result,
     append_to_draft_result,
     commit_draft_result,
     get_current_draft_result,
     get_story_status_result,
+    get_recent_canon_changes_result,
+    get_story_versions_result,
     get_character,
     get_character_result,
     get_chapter_result,
@@ -21,15 +24,17 @@ from mcp_server import (
     get_timeline_result,
     save_chapter_result,
     mark_draft_ready_result,
+    replace_current_draft_result,
     search_lore_result,
     semantic_search_story_result,
     update_relationship_result,
+    undo_last_commit_result,
     validate_story_claims_result,
     validate_story_change_proposal_result,
 )
 from services import StoryChangeProposal
 from services.continuity_service import CharacterExistsClaim
-from services import StoryService
+from services import ProjectRegistry, StoryService
 
 
 def test_mcp_draft_autosave_is_bounded_and_commit_is_explicit(tmp_path) -> None:
@@ -51,6 +56,65 @@ def test_mcp_draft_autosave_is_bounded_and_commit_is_explicit(tmp_path) -> None:
     committed = commit_draft_result(service, [], [], True)
     assert committed["ok"] is True
     assert service.get_chapter_by_number(1).content == "First scene.\n\nSecond scene."
+
+
+def test_mcp_draft_rewrite_reports_revision_conflict(tmp_path) -> None:
+    service = StoryService(Database(tmp_path / "rewrite.db"))
+    created = append_to_draft_result(service, 1, "Opening", "Original.")
+    revision = created["draft"]["revision"]
+
+    replaced = replace_current_draft_result(service, "Rewritten.", revision)
+    stale = replace_current_draft_result(service, "Stale.", revision)
+
+    assert replaced["ok"] is True
+    assert replaced["canon_changed"] is False
+    assert replaced["draft"]["revision"] == revision + 1
+    assert stale["ok"] is False
+    assert stale["error"]["code"] == "draft_revision_conflict"
+    assert service.get_chapter_by_number(1) is None
+
+
+def test_mcp_project_delete_returns_structured_confirmation_error(tmp_path) -> None:
+    registry = ProjectRegistry(tmp_path / "projects")
+    project = registry.create_project("Disposable")
+
+    mismatch = delete_story_project_result(
+        registry, project["project_id"], "Wrong", True
+    )
+    deleted = delete_story_project_result(
+        registry, project["project_id"], "Disposable", True
+    )
+
+    assert mismatch == {
+        "ok": False,
+        "error": {
+            "code": "confirmation_mismatch",
+            "message": "Project deletion was not confirmed.",
+        },
+    }
+    assert deleted["ok"] is True
+    assert deleted["project"]["deleted"] is True
+
+
+def test_mcp_version_read_and_undo_are_structured(tmp_path) -> None:
+    service = StoryService(Database(tmp_path / "versions.db"))
+    append_to_draft_result(service, 1, "One", "Draft text.")
+    mark_draft_ready_result(service)
+    commit = commit_draft_result(service, [], [], True)
+    version_id = commit["canonical_version_id"]
+
+    versions = get_story_versions_result(service)
+    recent = get_recent_canon_changes_result(service)
+    undone = undo_last_commit_result(service, version_id)
+
+    assert versions["versions"][0]["version_id"] == version_id
+    assert recent["changes"][0]["commit_id"] == commit["commit_id"]
+    assert recent["changes"][0]["canon_revision"] == commit["canon_revision"]
+    assert recent["changes"][0]["canon_delta"] == commit["canon_delta"]
+    assert undone["ok"] is True
+    assert undone["semantic_index"] == "rebuild_required"
+    assert service.get_chapter_by_number(1) is None
+    assert get_recent_canon_changes_result(service)["changes"] == []
 
 
 def test_mcp_character_result_includes_description_and_facts(tmp_path) -> None:

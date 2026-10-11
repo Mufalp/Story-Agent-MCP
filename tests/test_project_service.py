@@ -140,3 +140,47 @@ def test_duplicate_display_name_does_not_overwrite_project(tmp_path) -> None:
     assert duplicate.value.code == "project_name_exists"
     assert registry.list_projects()["total_count"] == 1
     assert registry.current_project()["project"]["project_id"] == original["project_id"]
+
+
+def test_delete_project_requires_confirmation_and_preserves_other_projects(
+    tmp_path,
+) -> None:
+    root = tmp_path / "managed"
+    registry = ProjectRegistry(root)
+    first = registry.create_project("Disposable Story")
+    first_path = registry.current_database_path()
+    initialize(first_path, "Disposable", "Mara")
+    second = registry.create_project("Keeper Story")
+    second_path = registry.current_database_path()
+    initialize(second_path, "Keeper", "Ivo")
+
+    with pytest.raises(ProjectRegistryError) as mismatch:
+        registry.delete_project(first["project_id"], "Wrong Name")
+    assert mismatch.value.code == "confirmation_mismatch"
+    assert first_path.exists()
+
+    deleted = registry.delete_project(first["project_id"], "Disposable Story")
+
+    assert deleted["deleted"] is True
+    assert deleted["selected_project_cleared"] is False
+    assert not first_path.exists()
+    assert second_path.exists()
+    assert registry.current_project()["project"]["project_id"] == second["project_id"]
+    assert [item["display_name"] for item in registry.list_projects()["projects"]] == [
+        "Keeper Story"
+    ]
+
+
+def test_delete_selected_project_requires_extra_explicit_intent(tmp_path) -> None:
+    registry = ProjectRegistry(tmp_path / "managed")
+    project = registry.create_project("Selected Story")
+
+    with pytest.raises(ProjectRegistryError) as selected:
+        registry.delete_project(project["project_id"], "Selected Story")
+    assert selected.value.code == "project_is_selected"
+
+    result = registry.delete_project(
+        project["project_id"], "Selected Story", delete_selected=True
+    )
+    assert result["selected_project_cleared"] is True
+    assert registry.current_project() == {"selected": False, "project": None}

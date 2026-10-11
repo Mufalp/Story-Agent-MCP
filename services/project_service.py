@@ -6,10 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from database import Database
+from database import Database, DatabaseSchemaError, CURRENT_SCHEMA_VERSION
 
-from .story_service import StoryService
-from .workflow_service import StoryWorkspaceService
 
 
 MAX_PROJECTS = 100
@@ -149,6 +147,10 @@ class ProjectRegistry:
                     "project_database_missing",
                     "The registered story project database is unavailable.",
                 )
+            try:
+                Database(path).initialize()
+            except DatabaseSchemaError as exc:
+                raise ProjectRegistryError(exc.code, str(exc)) from exc
             connection.execute(
                 """INSERT INTO current_story_project (id, project_id, selected_at)
                    VALUES (1, ?, ?)
@@ -158,6 +160,94 @@ class ProjectRegistry:
                 (cleaned_id, timestamp),
             )
         return self._public_project(project, selected=True)
+
+    def delete_project(
+        self,
+        project_id: str,
+        confirmation_name: str,
+        *,
+        delete_selected: bool = False,
+    ) -> dict[str, object]:
+        """Delete one registered project without accepting caller-owned paths."""
+        cleaned_id = self._project_id(project_id)
+        if not isinstance(confirmation_name, str):
+            raise ProjectRegistryError(
+                "confirmation_mismatch", "Project deletion was not confirmed."
+            )
+
+        connection = self._connect()
+        original_path: Path | None = None
+        quarantine_path: Path | None = None
+        project: StoryProject | None = None
+        selected = False
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM story_projects WHERE project_id = ?", (cleaned_id,)
+            ).fetchone()
+            if row is None:
+                raise ProjectRegistryError(
+                    "project_not_found",
+                    f"Story project '{cleaned_id}' is not registered.",
+                )
+            project = self._project(row)
+            if confirmation_name.strip() != project.display_name:
+                raise ProjectRegistryError(
+                    "confirmation_mismatch", "Project deletion was not confirmed."
+                )
+            selected = self._selected_id(connection) == cleaned_id
+            if selected and not delete_selected:
+                raise ProjectRegistryError(
+                    "project_is_selected",
+                    "The selected project was not deleted. Select another project or "
+                    "explicitly confirm deletion of the selected project.",
+                )
+
+            original_path = self._safe_database_path(project.database_filename)
+            if not original_path.is_file():
+                raise ProjectRegistryError(
+                    "project_database_missing",
+                    "The registered story project database is unavailable.",
+                )
+            quarantine_path = self.stories_directory / (
+                f".{project.database_filename}.{uuid.uuid4().hex}.deleting"
+            )
+            original_path.replace(quarantine_path)
+            if selected:
+                connection.execute(
+                    "DELETE FROM current_story_project WHERE project_id = ?",
+                    (cleaned_id,),
+                )
+            connection.execute(
+                "DELETE FROM story_projects WHERE project_id = ?", (cleaned_id,)
+            )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            if (
+                quarantine_path is not None
+                and original_path is not None
+                and quarantine_path.exists()
+                and not original_path.exists()
+            ):
+                quarantine_path.replace(original_path)
+            raise
+        finally:
+            connection.close()
+
+        assert project is not None and quarantine_path is not None
+        quarantine_path.unlink()
+        # SQLite sidecars are internal names derived only from the validated DB
+        # path. They normally do not exist with the default journal mode.
+        assert original_path is not None
+        for suffix in ("-wal", "-shm", "-journal"):
+            original_path.with_name(original_path.name + suffix).unlink(missing_ok=True)
+        return {
+            "project_id": project.project_id,
+            "display_name": project.display_name,
+            "deleted": True,
+            "selected_project_cleared": selected,
+        }
 
     def list_projects(self) -> dict[str, object]:
         with self._connect() as connection:
@@ -232,19 +322,60 @@ class ProjectRegistry:
             )
         return self._project(row)
 
+    def registered_database_path(self, project_id: str) -> Path:
+        """Resolve a registered ID for internal admin use without selecting it."""
+        project = self.get_project(project_id)
+        path = self._safe_database_path(project.database_filename)
+        if not path.is_file():
+            raise ProjectRegistryError(
+                "project_database_missing",
+                "The registered story project database is unavailable.",
+            )
+        return path
+
     def _public_project(
         self, project: StoryProject, *, selected: bool
     ) -> dict[str, object]:
         path = self._safe_database_path(project.database_filename)
-        metadata = None
+        schema_version: int | None = None
+        migration_required = False
+        compatible = False
+        story_title: str | None = None
+        schema_error: str | None = None
         if path.is_file():
-            story_service = StoryService(Database(path))
-            metadata = StoryWorkspaceService(story_service).get_metadata()
+            try:
+                status = Database(path).schema_status()
+                schema_version = int(status["schema_version"])
+                migration_required = bool(status["migration_required"])
+                compatible = bool(status["compatible"])
+                if compatible:
+                    uri = f"{path.resolve().as_uri()}?mode=ro"
+                    story_connection = sqlite3.connect(uri, uri=True)
+                    try:
+                        if story_connection.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                            "AND name = 'story_metadata'"
+                        ).fetchone():
+                            row = story_connection.execute(
+                                "SELECT title FROM story_metadata WHERE id = 1"
+                            ).fetchone()
+                            story_title = str(row[0]) if row is not None else None
+                    finally:
+                        story_connection.close()
+            except (DatabaseSchemaError, sqlite3.DatabaseError) as exc:
+                schema_error = (
+                    exc.code if isinstance(exc, DatabaseSchemaError) else "schema_invalid"
+                )
         return {
             "project_id": project.project_id,
             "display_name": project.display_name,
-            "initialized": metadata is not None,
-            "story_title": metadata.title if metadata is not None else None,
+            "initialized": story_title is not None,
+            "story_title": story_title,
+            "schema_version": schema_version,
+            "current_schema_version": CURRENT_SCHEMA_VERSION,
+            "migration_required": migration_required,
+            "compatible": compatible,
+            "schema_error": schema_error,
             "selected": selected,
             "created_at": project.created_at.isoformat(),
             "updated_at": project.updated_at.isoformat(),

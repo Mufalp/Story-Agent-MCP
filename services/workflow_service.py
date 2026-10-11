@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from models import DraftChapter, PendingStoryChange, StoryMetadata
+from database import CURRENT_SCHEMA_VERSION
 
 from .story_service import StoryService
 
@@ -18,6 +19,30 @@ MAX_RECENT_EXCERPT_CHARACTERS = 8_000
 MAX_SEGMENT_CHARACTERS = 8_000
 MAX_PENDING_CHANGES_PER_CALL = 30
 MAX_CONTEXT_PENDING_CHANGES = 30
+MAX_VERSION_RESULTS = 50
+MAX_RECENT_CANON_CHANGES = 20
+MAX_COMMIT_SUMMARY_CHARACTERS = 1_000
+MAX_DELTA_TEXT_CHARACTERS = 500
+
+CANONICAL_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "story_metadata": (
+        "id", "title", "premise", "genre", "tone", "setting_summary",
+        "created_at", "updated_at",
+    ),
+    "characters": ("id", "name", "description", "created_at"),
+    "character_facts": ("id", "character_id", "fact", "created_at"),
+    "chapters": (
+        "id", "number", "title", "content", "summary", "created_at", "updated_at",
+    ),
+    "story_events": (
+        "id", "description", "event_at", "chapter_id", "character_id", "created_at",
+    ),
+    "relationships": (
+        "id", "source_character_id", "target_character_id", "relationship_type",
+        "description", "created_at", "updated_at",
+    ),
+    "lore_entries": ("id", "title", "content", "created_at", "updated_at"),
+}
 
 
 class StoryInitializationError(ValueError):
@@ -198,6 +223,8 @@ class StoryWorkspaceService:
                     "be initialized or overwritten.",
                 )
 
+            self._set_revision_suppressed(connection, True)
+
             connection.execute(
                 """INSERT INTO story_metadata
                    (id, title, premise, genre, tone, setting_summary,
@@ -252,6 +279,8 @@ class StoryWorkspaceService:
                         timestamp,
                     ),
                 )
+            canon_revision = self._advance_canon_revision(connection)
+            self._set_revision_suppressed(connection, False)
 
         return {
             "ok": True,
@@ -260,6 +289,7 @@ class StoryWorkspaceService:
             "initial_fact_count": fact_count,
             "initial_lore_count": len(setup.initial_lore_entries),
             "opening_event_created": setup.opening_event is not None,
+            "canon_revision": canon_revision,
         }
 
     def initialization_block_reason(self) -> str | None:
@@ -355,7 +385,8 @@ class StoryWorkspaceService:
                     )
                 connection.execute(
                     """UPDATE draft_chapters
-                       SET title = ?, content = ?, summary_so_far = ?, updated_at = ?
+                       SET title = ?, content = ?, summary_so_far = ?,
+                           revision = revision + 1, updated_at = ?
                        WHERE id = ?""",
                     (cleaned_title, content, cleaned_summary, timestamp, row["id"]),
                 )
@@ -420,14 +451,16 @@ class StoryWorkspaceService:
                     )
                 if cleaned_summary is None:
                     connection.execute(
-                        "UPDATE draft_chapters SET title = ?, content = ?, updated_at = ? "
+                        "UPDATE draft_chapters SET title = ?, content = ?, "
+                        "revision = revision + 1, updated_at = ? "
                         "WHERE id = ?",
                         (cleaned_title, new_content, timestamp, row["id"]),
                     )
                 else:
                     connection.execute(
                         """UPDATE draft_chapters
-                           SET title = ?, content = ?, summary_so_far = ?, updated_at = ?
+                           SET title = ?, content = ?, summary_so_far = ?,
+                               revision = revision + 1, updated_at = ?
                            WHERE id = ?""",
                         (
                             cleaned_title,
@@ -440,6 +473,58 @@ class StoryWorkspaceService:
                 draft_id = int(row["id"])
             row = connection.execute(
                 "SELECT * FROM draft_chapters WHERE id = ?", (draft_id,)
+            ).fetchone()
+        return self._draft(row)
+
+    def replace_current_draft(
+        self,
+        content: str,
+        expected_revision: int,
+        summary_so_far: str | None = None,
+    ) -> DraftChapter:
+        """Replace only editable draft text using optimistic revision checking."""
+        if expected_revision <= 0:
+            raise ValueError("expected_revision must be greater than zero")
+        if len(content) > MAX_DRAFT_CHARACTERS:
+            raise ValueError(
+                f"draft content must not exceed {MAX_DRAFT_CHARACTERS} characters"
+            )
+        cleaned_summary = summary_so_far.strip() if summary_so_far is not None else None
+        if cleaned_summary is not None and len(cleaned_summary) > MAX_SUMMARY_CHARACTERS:
+            raise ValueError(
+                f"summary_so_far must not exceed {MAX_SUMMARY_CHARACTERS} characters"
+            )
+        timestamp = _serialize(_now())
+        with self.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = self._active_draft_row(connection)
+            if row is None:
+                raise ValueError("there is no active draft")
+            if row["status"] != "in_progress":
+                raise ValueError("a ready-for-commit draft can no longer be edited")
+            actual_revision = int(row["revision"])
+            if actual_revision != expected_revision:
+                raise ValueError(
+                    "draft revision conflict: expected "
+                    f"{expected_revision}, current revision is {actual_revision}"
+                )
+            if cleaned_summary is None:
+                connection.execute(
+                    """UPDATE draft_chapters
+                       SET content = ?, revision = revision + 1, updated_at = ?
+                       WHERE id = ?""",
+                    (content, timestamp, row["id"]),
+                )
+            else:
+                connection.execute(
+                    """UPDATE draft_chapters
+                       SET content = ?, summary_so_far = ?,
+                           revision = revision + 1, updated_at = ?
+                       WHERE id = ?""",
+                    (content, cleaned_summary, timestamp, row["id"]),
+                )
+            row = connection.execute(
+                "SELECT * FROM draft_chapters WHERE id = ?", (row["id"],)
             ).fetchone()
         return self._draft(row)
 
@@ -458,6 +543,7 @@ class StoryWorkspaceService:
         return {
             "found": True,
             "draft_id": draft.id,
+            "revision": draft.revision,
             "chapter_number": draft.chapter_number,
             "start": start,
             "next_start": next_start,
@@ -480,6 +566,7 @@ class StoryWorkspaceService:
                 "title": draft.title,
                 "status": draft.status,
                 "summary_so_far": draft.summary_so_far,
+                "revision": draft.revision,
                 "recent_excerpt": draft.content[-MAX_RECENT_EXCERPT_CHARACTERS:],
                 "content_characters": len(draft.content),
                 "updated_at": draft.updated_at.isoformat(),
@@ -605,9 +692,21 @@ class StoryWorkspaceService:
             "draft_status": draft.status if draft else None,
             "draft_characters": len(draft.content) if draft else 0,
             "draft_last_autosaved_at": draft.updated_at.isoformat() if draft else None,
+            "draft_revision": draft.revision if draft else None,
             "committed": False if draft else bool(chapters),
             "pending_change_count": pending_count,
+            "canon_revision": self.get_canon_revision(),
+            "schema_version": self.database.schema_status()["schema_version"],
+            "current_schema_version": CURRENT_SCHEMA_VERSION,
+            "migration_required": False,
         }
+
+    def get_canon_revision(self) -> int:
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT revision FROM canon_state WHERE id = 1"
+            ).fetchone()
+        return int(row["revision"])
 
     def commit_current_draft(
         self,
@@ -680,6 +779,10 @@ class StoryWorkspaceService:
                 raise ValueError(
                     f"canonical chapter {draft['chapter_number']} already exists"
                 )
+            self._set_revision_suppressed(connection, True)
+            version_id = self._create_canonical_version(
+                connection, int(draft["chapter_number"]), timestamp
+            )
             cursor = connection.execute(
                 """INSERT INTO chapters
                    (number, title, content, summary, created_at, updated_at)
@@ -704,16 +807,67 @@ class StoryWorkspaceService:
                 "event": 4,
             }
             accepted_rows.sort(key=lambda row: (priority[str(row["change_type"])], row["id"]))
+            canon_delta: dict[str, list[dict[str, object]]] = {
+                "events": [],
+                "character_facts": [],
+                "relationship_changes": [],
+                "lore_changes": [],
+                "new_characters": [],
+                "other_changes": [],
+            }
             for row in accepted_rows:
                 change_type = str(row["change_type"])
                 payload = json.loads(row["payload_json"])
+                relationship_action = None
+                if change_type == "relationship":
+                    relationship_action = self._relationship_action(
+                        connection, payload
+                    )
                 created = self._apply_change(
                     connection, change_type, payload, chapter_id, timestamp
                 )
                 if created:
                     applied_counts[change_type] += 1
+                    self._append_canon_delta(
+                        canon_delta,
+                        change_type,
+                        payload,
+                        relationship_action=relationship_action,
+                    )
                 else:
                     skipped_counts[change_type] += 1
+
+            canon_revision = self._advance_canon_revision(connection)
+            self._set_revision_suppressed(connection, False)
+            summary = self._bounded_text(
+                str(draft["summary_so_far"]), MAX_COMMIT_SUMMARY_CHARACTERS
+            )
+            metadata = connection.execute(
+                "SELECT title FROM story_metadata WHERE id = 1"
+            ).fetchone()
+            story_title = str(metadata["title"]) if metadata is not None else None
+            delta_json = json.dumps(
+                canon_delta,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            commit_cursor = connection.execute(
+                """INSERT INTO canon_commits
+                   (version_id, canon_revision, story_title, chapter_number,
+                    chapter_summary, delta_json, created_at, active)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 1)""",
+                (
+                    version_id,
+                    canon_revision,
+                    story_title,
+                    draft["chapter_number"],
+                    summary,
+                    delta_json,
+                    timestamp,
+                ),
+            )
+            commit_id = int(commit_cursor.lastrowid)
 
             connection.execute(
                 """UPDATE draft_chapters
@@ -742,7 +896,295 @@ class StoryWorkspaceService:
             "accepted_change_ids": sorted(accepted),
             "rejected_change_ids": sorted(rejected),
             "draft_status": str(final_draft["status"]),
+            "canonical_version_id": version_id,
+            "commit_id": commit_id,
+            "canon_revision": canon_revision,
+            "story_identifier": {"story_title": story_title},
+            "chapter_number": int(chapter["number"]),
+            "chapter_summary": summary,
+            "canon_delta": canon_delta,
+            "committed_at": timestamp,
+            "semantic_index": "rebuild_required",
         }
+
+    def get_recent_canon_changes(self, count: int = 3) -> dict[str, object]:
+        if count <= 0 or count > MAX_RECENT_CANON_CHANGES:
+            raise ValueError(
+                f"count must be between 1 and {MAX_RECENT_CANON_CHANGES}"
+            )
+        with self.database.connect() as connection:
+            revision = int(
+                connection.execute(
+                    "SELECT revision FROM canon_state WHERE id = 1"
+                ).fetchone()["revision"]
+            )
+            rows = connection.execute(
+                """SELECT id, version_id, canon_revision, story_title,
+                          chapter_number, chapter_summary, delta_json, created_at
+                   FROM canon_commits
+                   WHERE active = 1
+                   ORDER BY canon_revision DESC, id DESC
+                   LIMIT ?""",
+                (count,),
+            ).fetchall()
+        return {
+            "ok": True,
+            "canon_revision": revision,
+            "changes": [self._canon_commit_payload(row) for row in rows],
+            "count": len(rows),
+            "maximum_count": MAX_RECENT_CANON_CHANGES,
+        }
+
+    def get_story_versions(self, limit: int = 10) -> dict[str, object]:
+        if limit <= 0 or limit > MAX_VERSION_RESULTS:
+            raise ValueError(f"limit must be between 1 and {MAX_VERSION_RESULTS}")
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """SELECT id, operation, chapter_number, created_at, restored_at
+                   FROM canonical_versions ORDER BY id DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return {
+            "ok": True,
+            "versions": [
+                {
+                    "version_id": int(row["id"]),
+                    "operation": str(row["operation"]),
+                    "chapter_number": int(row["chapter_number"]),
+                    "created_at": str(row["created_at"]),
+                    "restored": row["restored_at"] is not None,
+                    "restored_at": str(row["restored_at"]) if row["restored_at"] else None,
+                }
+                for row in rows
+            ],
+        }
+
+    def undo_last_commit(self, expected_version_id: int) -> dict[str, object]:
+        if expected_version_id <= 0:
+            raise ValueError("expected_version_id must be greater than zero")
+        restored_at = _serialize(_now())
+        with self.database.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """SELECT * FROM canonical_versions
+                   WHERE restored_at IS NULL ORDER BY id DESC LIMIT 1"""
+            ).fetchone()
+            if row is None:
+                raise ValueError("there is no canonical chapter commit to undo")
+            actual_version_id = int(row["id"])
+            if actual_version_id != expected_version_id:
+                raise ValueError(
+                    "canonical version conflict: expected latest version "
+                    f"{expected_version_id}, current latest version is {actual_version_id}"
+                )
+            self._set_revision_suppressed(connection, True)
+            snapshot = json.loads(str(row["snapshot_json"]))
+            self._restore_canonical_snapshot(connection, snapshot)
+            canon_revision = self._advance_canon_revision(connection)
+            self._set_revision_suppressed(connection, False)
+            connection.execute(
+                "UPDATE canonical_versions SET restored_at = ? WHERE id = ?",
+                (restored_at, actual_version_id),
+            )
+            connection.execute(
+                """UPDATE canon_commits
+                   SET active = 0, undone_at = ?, undone_by_revision = ?
+                   WHERE version_id = ? AND active = 1""",
+                (restored_at, canon_revision, actual_version_id),
+            )
+            # Search data is derived. Removing it guarantees rolled-back text
+            # cannot be returned; an explicit rebuild recreates a fresh index.
+            connection.execute("DELETE FROM semantic_chunks")
+            connection.execute("DELETE FROM semantic_index_state")
+
+        return {
+            "ok": True,
+            "action": "canonical_commit_undone",
+            "version_id": expected_version_id,
+            "restored_to": "immediately_before_chapter_commit",
+            "undone_chapter_number": int(row["chapter_number"]),
+            "semantic_index": "rebuild_required",
+            "draft_state_restored": False,
+            "canon_revision": canon_revision,
+        }
+
+    @staticmethod
+    def _set_revision_suppressed(
+        connection: sqlite3.Connection, suppressed: bool
+    ) -> None:
+        connection.execute(
+            "UPDATE canon_revision_control SET suppressed = ? WHERE id = 1",
+            (1 if suppressed else 0,),
+        )
+
+    @staticmethod
+    def _advance_canon_revision(connection: sqlite3.Connection) -> int:
+        connection.execute(
+            "UPDATE canon_state SET revision = revision + 1 WHERE id = 1"
+        )
+        row = connection.execute(
+            "SELECT revision FROM canon_state WHERE id = 1"
+        ).fetchone()
+        return int(row["revision"])
+
+    @staticmethod
+    def _bounded_text(value: object, maximum: int) -> str:
+        text = str(value).strip()
+        return text if len(text) <= maximum else text[:maximum]
+
+    def _relationship_action(
+        self, connection: sqlite3.Connection, payload: dict[str, object]
+    ) -> str:
+        first = self._require_character(connection, str(payload["character_a"]))
+        second = self._require_character(connection, str(payload["character_b"]))
+        row = connection.execute(
+            """SELECT 1 FROM relationships
+               WHERE (source_character_id = ? AND target_character_id = ?)
+                  OR (source_character_id = ? AND target_character_id = ?)
+               LIMIT 1""",
+            (first["id"], second["id"], second["id"], first["id"]),
+        ).fetchone()
+        return "updated" if row is not None else "created"
+
+    def _append_canon_delta(
+        self,
+        delta: dict[str, list[dict[str, object]]],
+        change_type: str,
+        payload: dict[str, object],
+        *,
+        relationship_action: str | None = None,
+    ) -> None:
+        bounded = lambda value: self._bounded_text(value, MAX_DELTA_TEXT_CHARACTERS)
+        if change_type == "event":
+            delta["events"].append(
+                {
+                    "description": bounded(payload["description"]),
+                    "event_at": str(payload["event_at"]),
+                    "character": payload.get("character_name"),
+                }
+            )
+        elif change_type == "character_fact":
+            delta["character_facts"].append(
+                {
+                    "character": bounded(payload["character"]),
+                    "fact": bounded(payload["fact"]),
+                }
+            )
+        elif change_type == "relationship":
+            delta["relationship_changes"].append(
+                {
+                    "character_a": bounded(payload["character_a"]),
+                    "character_b": bounded(payload["character_b"]),
+                    "relationship_type": bounded(payload["relationship_type"]),
+                    "description": bounded(payload.get("description", "")),
+                    "action": relationship_action or "changed",
+                }
+            )
+        elif change_type == "lore":
+            delta["lore_changes"].append(
+                {
+                    "topic": bounded(payload["topic"]),
+                    "content": bounded(payload["content"]),
+                }
+            )
+        elif change_type == "new_character":
+            delta["new_characters"].append(
+                {
+                    "name": bounded(payload["name"]),
+                    "description": bounded(payload.get("description", "")),
+                }
+            )
+
+    @staticmethod
+    def _canon_commit_payload(row: sqlite3.Row) -> dict[str, object]:
+        return {
+            "commit_id": int(row["id"]),
+            "canonical_version_id": int(row["version_id"]),
+            "canon_revision": int(row["canon_revision"]),
+            "story_identifier": {"story_title": row["story_title"]},
+            "chapter_number": int(row["chapter_number"]),
+            "chapter_summary": str(row["chapter_summary"]),
+            "canon_delta": json.loads(str(row["delta_json"])),
+            "committed_at": str(row["created_at"]),
+        }
+
+    @staticmethod
+    def _create_canonical_version(
+        connection: sqlite3.Connection, chapter_number: int, timestamp: str
+    ) -> int:
+        tables: dict[str, list[dict[str, object]]] = {}
+        for table, columns in CANONICAL_TABLE_COLUMNS.items():
+            selected = ", ".join(columns)
+            rows = connection.execute(
+                f"SELECT {selected} FROM {table} ORDER BY id"
+            ).fetchall()
+            tables[table] = [dict(row) for row in rows]
+        snapshot_json = json.dumps(
+            {"schema_version": 1, "tables": tables},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        cursor = connection.execute(
+            """INSERT INTO canonical_versions
+               (operation, chapter_number, snapshot_json, created_at)
+               VALUES ('chapter_commit', ?, ?, ?)""",
+            (chapter_number, snapshot_json, timestamp),
+        )
+        return int(cursor.lastrowid)
+
+    @staticmethod
+    def _restore_canonical_snapshot(
+        connection: sqlite3.Connection, snapshot: object
+    ) -> None:
+        if not isinstance(snapshot, dict) or snapshot.get("schema_version") != 1:
+            raise ValueError("canonical version snapshot is invalid")
+        tables = snapshot.get("tables")
+        if not isinstance(tables, dict) or set(tables) != set(CANONICAL_TABLE_COLUMNS):
+            raise ValueError("canonical version snapshot is incomplete")
+
+        draft_links = connection.execute(
+            "SELECT id, canonical_chapter_id FROM draft_chapters "
+            "WHERE canonical_chapter_id IS NOT NULL"
+        ).fetchall()
+        connection.execute(
+            "UPDATE draft_chapters SET canonical_chapter_id = NULL "
+            "WHERE canonical_chapter_id IS NOT NULL"
+        )
+        for table in (
+            "story_events", "character_facts", "relationships", "lore_entries",
+            "chapters", "characters", "story_metadata",
+        ):
+            connection.execute(f"DELETE FROM {table}")
+
+        for table in (
+            "story_metadata", "characters", "chapters", "character_facts",
+            "relationships", "lore_entries", "story_events",
+        ):
+            columns = CANONICAL_TABLE_COLUMNS[table]
+            rows = tables[table]
+            if not isinstance(rows, list):
+                raise ValueError("canonical version snapshot table is invalid")
+            placeholders = ", ".join("?" for _ in columns)
+            column_sql = ", ".join(columns)
+            for item in rows:
+                if not isinstance(item, dict) or set(item) != set(columns):
+                    raise ValueError("canonical version snapshot row is invalid")
+                connection.execute(
+                    f"INSERT INTO {table} ({column_sql}) VALUES ({placeholders})",
+                    tuple(item[column] for column in columns),
+                )
+
+        restored_chapter_ids = {
+            int(item["id"]) for item in tables["chapters"]
+        }
+        for link in draft_links:
+            chapter_id = int(link["canonical_chapter_id"])
+            if chapter_id in restored_chapter_ids:
+                connection.execute(
+                    "UPDATE draft_chapters SET canonical_chapter_id = ? WHERE id = ?",
+                    (chapter_id, link["id"]),
+                )
 
     def _apply_change(
         self,
@@ -945,6 +1387,7 @@ class StoryWorkspaceService:
             title=row["title"],
             content=row["content"],
             summary_so_far=row["summary_so_far"],
+            revision=int(row["revision"]),
             status=row["status"],
             canonical_chapter_id=row["canonical_chapter_id"],
             created_at=_deserialize(row["created_at"]),

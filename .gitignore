@@ -4,6 +4,7 @@ __pycache__/
 .venv/
 data/*.db
 data/*.db-*
+*.schema-v*.bak
 data/models/
 data/stories/
 data/projects/

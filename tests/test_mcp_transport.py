@@ -57,9 +57,13 @@ def test_stdio_server_exposes_and_runs_controlled_story_tools(tmp_path) -> None:
                     "initialize_story",
                     "save_draft",
                     "append_to_draft",
+                    "replace_current_draft",
                     "save_pending_draft_changes",
                     "mark_draft_ready",
                     "commit_draft",
+                    "get_story_versions",
+                    "get_recent_canon_changes",
+                    "undo_last_commit",
                     "create_character",
                     "save_chapter",
                     "add_story_event",
@@ -69,25 +73,49 @@ def test_stdio_server_exposes_and_runs_controlled_story_tools(tmp_path) -> None:
                     "list_story_projects",
                     "create_story_project",
                     "select_story_project",
+                    "delete_story_project",
                     "get_current_story_project",
                 ]
                 assert all(
                     "read-only" in tool.description.lower()
                     for tool in tools.tools[:7]
                 )
-                assert all(
-                    tool.annotations.readOnlyHint is True
-                    for tool in tools.tools[7:13]
-                )
-                assert all(
-                    tool.annotations.readOnlyHint is False
-                    and tool.annotations.destructiveHint is False
-                    for tool in tools.tools[13:25]
-                )
-                assert tools.tools[25].annotations.readOnlyHint is True
-                assert tools.tools[26].annotations.readOnlyHint is False
-                assert tools.tools[27].annotations.readOnlyHint is False
-                assert tools.tools[28].annotations.readOnlyHint is True
+                by_name = {tool.name: tool for tool in tools.tools}
+                for name in (
+                    "semantic_search_story",
+                    "validate_story_claims",
+                    "validate_story_change_proposal",
+                    "get_story_status",
+                    "get_current_draft",
+                    "get_draft_segment",
+                    "get_story_versions",
+                    "get_recent_canon_changes",
+                    "list_story_projects",
+                    "get_current_story_project",
+                ):
+                    assert by_name[name].annotations.readOnlyHint is True
+                for name in ("undo_last_commit", "delete_story_project"):
+                    assert by_name[name].annotations.readOnlyHint is False
+                    assert by_name[name].annotations.destructiveHint is True
+                for name in (
+                    "initialize_story",
+                    "save_draft",
+                    "append_to_draft",
+                    "replace_current_draft",
+                    "save_pending_draft_changes",
+                    "mark_draft_ready",
+                    "commit_draft",
+                    "create_character",
+                    "save_chapter",
+                    "add_story_event",
+                    "add_character_fact",
+                    "update_relationship",
+                    "add_lore_entry",
+                    "create_story_project",
+                    "select_story_project",
+                ):
+                    assert by_name[name].annotations.readOnlyHint is False
+                    assert by_name[name].annotations.destructiveHint is False
                 initialize_tool = next(
                     tool for tool in tools.tools if tool.name == "initialize_story"
                 )
@@ -298,6 +326,104 @@ def test_stdio_server_exposes_and_runs_controlled_story_tools(tmp_path) -> None:
                 assert "Mapped a hidden school corridor" in (
                     character_readback.structuredContent["facts"]
                 )
+
+    asyncio.run(exercise_server())
+
+
+def test_stdio_delete_rewrite_and_undo_workflow(tmp_path) -> None:
+    async def exercise_server() -> None:
+        parameters = StdioServerParameters(
+            command=sys.executable,
+            args=[str(PROJECT_ROOT / "mcp_server.py")],
+            cwd=PROJECT_ROOT,
+            env={
+                **os.environ,
+                "STORY_AGENT_PROJECTS_DIR": str(tmp_path / "projects"),
+                "STORY_AGENT_DATABASE": str(tmp_path / "legacy.db"),
+            },
+        )
+        async with stdio_client(parameters) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                created = await session.call_tool(
+                    "create_story_project", {"display_name": "Disposable MCP Story"}
+                )
+                project_id = created.structuredContent["project"]["project_id"]
+                initialized = await session.call_tool(
+                    "initialize_story",
+                    {
+                        "title": "Disposable",
+                        "premise": "A temporary integration story.",
+                        "genre": "Fantasy",
+                        "tone": "Quiet",
+                        "setting_summary": "A temporary harbor.",
+                        "main_character_name": "Mara",
+                    },
+                )
+                assert initialized.structuredContent["ok"] is True
+
+                autosaved = await session.call_tool(
+                    "append_to_draft",
+                    {
+                        "chapter_number": 1,
+                        "title": "Opening",
+                        "content_chunk": "Mara entered the harbor.",
+                    },
+                )
+                revision = autosaved.structuredContent["draft"]["revision"]
+                rewritten = await session.call_tool(
+                    "replace_current_draft",
+                    {
+                        "content": "Mara crossed the harbor in silence.",
+                        "expected_draft_revision": revision,
+                    },
+                )
+                assert rewritten.structuredContent["canon_changed"] is False
+                before_commit = await session.call_tool("get_chapter", {"number": 1})
+                assert before_commit.structuredContent["found"] is False
+
+                await session.call_tool("mark_draft_ready", {})
+                committed = await session.call_tool(
+                    "commit_draft",
+                    {
+                        "accepted_change_ids": [],
+                        "rejected_change_ids": [],
+                        "continuity_reviewed": True,
+                    },
+                )
+                version_id = committed.structuredContent["canonical_version_id"]
+                versions = await session.call_tool("get_story_versions", {"limit": 5})
+                assert versions.structuredContent["versions"][0]["version_id"] == version_id
+                recent = await session.call_tool(
+                    "get_recent_canon_changes", {"count": 3}
+                )
+                assert recent.structuredContent["changes"][0]["commit_id"] == (
+                    committed.structuredContent["commit_id"]
+                )
+                assert recent.structuredContent["changes"][0]["chapter_summary"] == ""
+
+                undone = await session.call_tool(
+                    "undo_last_commit", {"expected_version_id": version_id}
+                )
+                assert undone.structuredContent["ok"] is True
+                after_undo = await session.call_tool("get_chapter", {"number": 1})
+                assert after_undo.structuredContent["found"] is False
+                recent_after_undo = await session.call_tool(
+                    "get_recent_canon_changes", {"count": 3}
+                )
+                assert recent_after_undo.structuredContent["changes"] == []
+
+                deleted = await session.call_tool(
+                    "delete_story_project",
+                    {
+                        "project_id": project_id,
+                        "confirmation_name": "Disposable MCP Story",
+                        "delete_selected": True,
+                    },
+                )
+                assert deleted.structuredContent["project"]["deleted"] is True
+                projects = await session.call_tool("list_story_projects", {})
+                assert projects.structuredContent["projects"] == []
 
     asyncio.run(exercise_server())
 

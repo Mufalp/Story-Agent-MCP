@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from database import Database
+from database import Database, DatabaseSchemaError
 from services import (
     FastEmbedder,
     InitialLoreEntry,
@@ -110,6 +110,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("init", help="guided setup for a new story database")
     commands.add_parser("status", help="show canonical and draft status")
+    commands.add_parser(
+        "schema-status", help="inspect schema version without migrating the database"
+    )
     draft = commands.add_parser("draft", help="show bounded current draft context")
     draft.add_argument("--start", type=int)
     draft.add_argument("--max-characters", type=int, default=4_000)
@@ -203,6 +206,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
 
+    if args.command == "schema-status":
+        _print(Database(args.database).schema_status())
+        return 0
+
     service = StoryService(Database(args.database))
     workspace = StoryWorkspaceService(service)
 
@@ -290,7 +297,7 @@ def main() -> int:
 def cli() -> int:
     try:
         return main()
-    except (ValueError, LookupError, sqlite3.IntegrityError) as exc:
+    except (ValueError, LookupError, sqlite3.IntegrityError, DatabaseSchemaError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

@@ -11,7 +11,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from database import Database
+from database import Database, DatabaseSchemaError
 from models import Chapter
 from services import (
     ContinuityService,
@@ -146,6 +146,10 @@ DraftSummary = Annotated[str, Field(max_length=5_000)]
 DraftSegmentStart = Annotated[int, Field(ge=0)]
 DraftSegmentSize = Annotated[int, Field(ge=1, le=8_000)]
 DraftChangeIds = Annotated[list[int], Field(max_length=100)]
+DraftRevision = Annotated[int, Field(gt=0)]
+VersionId = Annotated[int, Field(gt=0)]
+VersionLimit = Annotated[int, Field(ge=1, le=50)]
+RecentCanonChangeCount = Annotated[int, Field(ge=1, le=20)]
 SetupTitle = Annotated[str, Field(min_length=1, max_length=200)]
 SetupPremise = Annotated[str, Field(min_length=1, max_length=5_000)]
 SetupShortText = Annotated[str, Field(min_length=1, max_length=200)]
@@ -156,6 +160,7 @@ SetupFact = Annotated[str, Field(min_length=1, max_length=1_000)]
 SetupFacts = Annotated[list[SetupFact], Field(max_length=20)]
 SetupLore = Annotated[list[InitialLoreEntry], Field(max_length=20)]
 ProjectDisplayName = Annotated[str, Field(min_length=1, max_length=100)]
+ProjectConfirmationName = Annotated[str, Field(min_length=1, max_length=100)]
 ProjectId = Annotated[
     str,
     Field(
@@ -190,7 +195,14 @@ server = FastMCP(
         "empty project. Then call initialize_story when all required setup fields "
         "are available. To switch stories, list projects if "
         "needed and explicitly call select_story_project with its registered ID. "
-        "Do not invent required details or require the CLI for normal setup."
+        "Draft rewrites must be user-initiated and use replace_current_draft "
+        "with the revision returned by get_current_draft. Before project deletion, "
+        "resolve the exact registered project and obtain explicit confirmation. "
+        "Before canonical undo, call get_story_versions and pass the latest version "
+        "ID to undo_last_commit only after explicit user intent. At a new session "
+        "or when recent committed changes matter, call get_recent_canon_changes. "
+        "Do not invent "
+        "required details or require the CLI for normal setup."
     ),
 )
 
@@ -204,6 +216,12 @@ READ_ONLY_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=True,
     destructiveHint=False,
     idempotentHint=True,
+    openWorldHint=False,
+)
+DESTRUCTIVE_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=True,
+    idempotentHint=False,
     openWorldHint=False,
 )
 
@@ -274,6 +292,28 @@ def get_current_story_project_result(
     except ProjectRegistryError as exc:
         return _project_error(exc)
     return {"ok": True, **current}
+
+
+def delete_story_project_result(
+    registry: ProjectRegistry,
+    project_id: str,
+    confirmation_name: str,
+    delete_selected: bool = False,
+) -> dict[str, object]:
+    try:
+        deleted = registry.delete_project(
+            project_id,
+            confirmation_name,
+            delete_selected=delete_selected,
+        )
+    except ProjectRegistryError as exc:
+        return _project_error(exc)
+    except OSError:
+        return _write_error(
+            "project_deletion_failed",
+            "The story project could not be deleted safely.",
+        )
+    return {"ok": True, "project": deleted}
 
 
 def get_character_result(
@@ -378,6 +418,7 @@ def _draft_payload(draft: object) -> dict[str, object]:
         "status": draft.status,
         "content_characters": len(draft.content),
         "summary_so_far": draft.summary_so_far,
+        "revision": draft.revision,
         "updated_at": draft.updated_at.isoformat(),
     }
 
@@ -420,6 +461,7 @@ def initialize_story_result(
             "lore_entries": result["initial_lore_count"],
             "opening_event": result["opening_event_created"],
         },
+        "canon_revision": result["canon_revision"],
     }
 
 
@@ -470,6 +512,35 @@ def append_to_draft_result(
     return {"ok": True, "action": "autosaved", "draft": _draft_payload(draft)}
 
 
+def replace_current_draft_result(
+    story_service: StoryService,
+    content: str,
+    expected_draft_revision: int,
+    summary_so_far: str | None = None,
+) -> dict[str, object]:
+    workspace = StoryWorkspaceService(story_service)
+    try:
+        draft = workspace.replace_current_draft(
+            content, expected_draft_revision, summary_so_far
+        )
+    except ValueError as exc:
+        code = (
+            "draft_revision_conflict"
+            if "draft revision conflict" in str(exc)
+            else "draft_not_replaced"
+        )
+        return _write_error(code, str(exc))
+    return {
+        "ok": True,
+        "action": "draft_replaced",
+        "canon_changed": False,
+        "draft": _draft_payload(draft),
+        "pending_changes_require_review": bool(
+            workspace.list_pending_changes(draft.id)
+        ),
+    }
+
+
 def save_pending_draft_changes_result(
     story_service: StoryService, changes: list[PendingChange]
 ) -> dict[str, object]:
@@ -501,6 +572,40 @@ def commit_draft_result(
         )
     except (ValueError, sqlite3.IntegrityError) as exc:
         return _write_error("draft_not_committed", str(exc))
+
+
+def get_story_versions_result(
+    story_service: StoryService, limit: int = 10
+) -> dict[str, object]:
+    try:
+        return StoryWorkspaceService(story_service).get_story_versions(limit)
+    except ValueError as exc:
+        return _write_error("validation_error", str(exc))
+
+
+def get_recent_canon_changes_result(
+    story_service: StoryService, count: int = 3
+) -> dict[str, object]:
+    try:
+        return StoryWorkspaceService(story_service).get_recent_canon_changes(count)
+    except ValueError as exc:
+        return _write_error("validation_error", str(exc))
+
+
+def undo_last_commit_result(
+    story_service: StoryService, expected_version_id: int
+) -> dict[str, object]:
+    try:
+        return StoryWorkspaceService(story_service).undo_last_commit(
+            expected_version_id
+        )
+    except (ValueError, sqlite3.DatabaseError) as exc:
+        code = (
+            "canonical_version_conflict"
+            if "canonical version conflict" in str(exc)
+            else "canon_not_restored"
+        )
+        return _write_error(code, str(exc))
 
 
 def _chapter_payload(chapter: Chapter) -> dict[str, object]:
@@ -1740,7 +1845,10 @@ def get_story_status() -> dict[str, object]:
     Use this at the start of a writing session. It does not return full draft
     text and does not mutate either draft or canonical state.
     """
-    return get_story_status_result(StoryService(Database(_database_path())))
+    try:
+        return get_story_status_result(StoryService(Database(_database_path())))
+    except DatabaseSchemaError as exc:
+        return _write_error(exc.code, str(exc))
 
 
 @server.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -1855,6 +1963,27 @@ def append_to_draft(
 
 
 @server.tool(annotations=WRITE_ANNOTATIONS)
+def replace_current_draft(
+    content: DraftContent,
+    expected_draft_revision: DraftRevision,
+    summary_so_far: DraftSummary | None = None,
+) -> dict[str, object]:
+    """Replace active draft text after an explicit user rewrite request.
+
+    First call get_current_draft and read any needed segments, then provide the
+    returned revision. A stale revision is rejected rather than overwriting a
+    newer autosave. This affects draft text only: it never changes canon,
+    commits a chapter, or accepts pending proposals.
+    """
+    return replace_current_draft_result(
+        StoryService(Database(_database_path())),
+        content,
+        expected_draft_revision,
+        summary_so_far,
+    )
+
+
+@server.tool(annotations=WRITE_ANNOTATIONS)
 def save_pending_draft_changes(
     changes: list[PendingChange],
 ) -> dict[str, object]:
@@ -1896,6 +2025,48 @@ def commit_draft(
         accepted_change_ids,
         rejected_change_ids,
         continuity_reviewed,
+    )
+
+
+@server.tool(annotations=READ_ONLY_ANNOTATIONS)
+def get_story_versions(limit: VersionLimit = 10) -> dict[str, object]:
+    """List bounded recoverable canonical chapter-commit versions.
+
+    Version metadata is read-only and excludes snapshot contents. Call this
+    before undo_last_commit so the latest version ID and chapter are explicit.
+    """
+    return get_story_versions_result(
+        StoryService(Database(_database_path())), limit
+    )
+
+
+@server.tool(annotations=READ_ONLY_ANNOTATIONS)
+def get_recent_canon_changes(
+    count: RecentCanonChangeCount = 3,
+) -> dict[str, object]:
+    """Return recent active canonical chapter-commit receipts, newest first.
+
+    Use this at a new session or when recent durable changes are needed without
+    rereading full chapters. Results are bounded audit summaries; structured
+    canonical tables and exact read tools remain authoritative. Undone commits
+    are excluded. This tool is read-only.
+    """
+    return get_recent_canon_changes_result(
+        StoryService(Database(_database_path())), count
+    )
+
+
+@server.tool(annotations=DESTRUCTIVE_ANNOTATIONS)
+def undo_last_commit(expected_version_id: VersionId) -> dict[str, object]:
+    """Restore canon to immediately before the latest chapter commit.
+
+    Call only after explicit user intent. The expected version must equal the
+    latest unrestored version, preventing stale or ambiguous rollback. Draft
+    state is separate and is not restored. Derived semantic data is removed and
+    must be rebuilt before semantic search can return results.
+    """
+    return undo_last_commit_result(
+        StoryService(Database(_database_path())), expected_version_id
     )
 
 
@@ -2032,6 +2203,27 @@ def select_story_project(project_id: ProjectId) -> dict[str, object]:
     Selection is persisted across MCP server restarts.
     """
     return select_story_project_result(_project_registry(), project_id)
+
+
+@server.tool(annotations=DESTRUCTIVE_ANNOTATIONS)
+def delete_story_project(
+    project_id: ProjectId,
+    confirmation_name: ProjectConfirmationName,
+    delete_selected: bool = False,
+) -> dict[str, object]:
+    """Permanently delete one registered project after explicit confirmation.
+
+    Resolve the target with list_story_projects first. confirmation_name must
+    exactly match its display name. A selected project is rejected unless
+    delete_selected is explicitly true; successful selected deletion clears
+    selection and never switches silently. No filesystem path is accepted.
+    """
+    return delete_story_project_result(
+        _project_registry(),
+        project_id,
+        confirmation_name,
+        delete_selected,
+    )
 
 
 @server.tool(annotations=READ_ONLY_ANNOTATIONS)
