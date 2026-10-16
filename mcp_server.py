@@ -14,6 +14,7 @@ from pydantic import Field
 from database import Database, DatabaseSchemaError
 from models import Chapter
 from services import (
+    DiagnosticsService,
     ContinuityService,
     FastEmbedder,
     InitialLoreEntry,
@@ -1329,6 +1330,7 @@ def get_scene_context_result(
         )
 
     return {
+        "canon_revision": StoryWorkspaceService(story_service).get_canon_revision(),
         "request": {
             "characters": requested_characters,
             "current_chapter": current_chapter,
@@ -2234,6 +2236,20 @@ def get_current_story_project() -> dict[str, object]:
     and never changes project selection.
     """
     return get_current_story_project_result(_project_registry())
+
+
+@server.tool(annotations=READ_ONLY_ANNOTATIONS)
+def get_project_health(project_id: str | None = None) -> dict[str, object]:
+    """Inspect selected or registered story health, without repair or migration.
+
+    Checks bounded metadata and references, not model reasoning. Active drafts
+    are normal. Full snapshot/vector verification is an explicit CLI deep check.
+    No filesystem path can be supplied or returned.
+    """
+    root = _projects_directory()
+    if project_id is not None or os.getenv("STORY_AGENT_PROJECTS_DIR") or (root / "project_registry.db").exists():
+        return DiagnosticsService(root).get_project_health(project_id)
+    return DiagnosticsService(database_path=_database_path()).get_project_health()
 
 
 if __name__ == "__main__":

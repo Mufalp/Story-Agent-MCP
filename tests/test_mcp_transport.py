@@ -75,6 +75,7 @@ def test_stdio_server_exposes_and_runs_controlled_story_tools(tmp_path) -> None:
                     "select_story_project",
                     "delete_story_project",
                     "get_current_story_project",
+                    "get_project_health",
                 ]
                 assert all(
                     "read-only" in tool.description.lower()
@@ -92,6 +93,7 @@ def test_stdio_server_exposes_and_runs_controlled_story_tools(tmp_path) -> None:
                     "get_recent_canon_changes",
                     "list_story_projects",
                     "get_current_story_project",
+                    "get_project_health",
                 ):
                     assert by_name[name].annotations.readOnlyHint is True
                 for name in ("undo_last_commit", "delete_story_project"):

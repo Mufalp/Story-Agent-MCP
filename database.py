@@ -7,7 +7,7 @@ from collections.abc import Callable
 # Version 0 is reserved for databases created before explicit schema versions.
 # Such databases are recognized against the original story table contract before
 # they can enter the ordered migration chain.
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 LEGACY_BASELINE_VERSION = 1
 
 
@@ -373,7 +373,23 @@ V3_SCHEMA = SCHEMA
 # Version 4 supports chapter-scoped commit diagnostics.
 V4_INDEX_SQL = """CREATE INDEX IF NOT EXISTS idx_canon_commits_chapter_active
     ON canon_commits(chapter_number, active, canon_revision DESC);"""
-SCHEMA = V3_SCHEMA + "\n" + V4_INDEX_SQL
+INDEX_MANIFEST_SCHEMA = """
+CREATE TABLE IF NOT EXISTS semantic_index_manifest (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    project_id TEXT NOT NULL,
+    index_version INTEGER NOT NULL,
+    schema_version INTEGER NOT NULL,
+    chunking_version INTEGER NOT NULL,
+    source_count INTEGER NOT NULL,
+    canon_revision INTEGER NOT NULL,
+    source_digest TEXT NOT NULL,
+    vector_digest TEXT NOT NULL,
+    build_complete INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+SCHEMA = V3_SCHEMA + "\n" + V4_INDEX_SQL + "\n" + INDEX_MANIFEST_SCHEMA
 UNDIRECTED_RELATIONSHIP_INDEX_SQL = """CREATE UNIQUE INDEX IF NOT EXISTS
     idx_relationships_undirected_pair
     ON relationships(
@@ -471,6 +487,7 @@ class Database:
             tables = self._table_names(connection)
             if version == CURRENT_SCHEMA_VERSION:
                 self._validate_schema(connection, version)
+                self._validate_integrity(connection)
                 return
             if version == 0 and not tables:
                 self._create_current(connection)
@@ -602,7 +619,11 @@ class Database:
         if version >= 2:
             cls._require_columns(connection, V2_REQUIRED_COLUMNS, version)
         if version >= 3:
-            cls._require_columns(connection, V3_REQUIRED_COLUMNS, version)
+            # Search tables are disposable cache structures, not canon prerequisites.
+            cls._require_columns(connection, {
+                table: columns for table, columns in V3_REQUIRED_COLUMNS.items()
+                if table not in {"semantic_chunks", "semantic_index_state"}
+            }, version)
         if version >= 4:
             row = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'index' "
@@ -625,12 +646,17 @@ class Database:
                     "schema_invalid", f"Schema version {version} has an incompatible {table} table."
                 )
 
-    @staticmethod
-    def _validate_integrity(connection: sqlite3.Connection) -> None:
+    @classmethod
+    def _validate_integrity(cls, connection: sqlite3.Connection) -> None:
         if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise DatabaseSchemaError("schema_invalid", "Story database integrity check failed.")
         if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
             raise DatabaseSchemaError("schema_invalid", "Story database has invalid references.")
+        fields = ("title", "premise", "genre", "tone", "setting_summary")
+        if "story_metadata" in cls._table_names(connection) and set(fields).issubset(cls._columns(connection, "story_metadata")):
+            row = connection.execute("SELECT * FROM story_metadata WHERE id=1").fetchone()
+            if row is not None and any(not isinstance(row[field], str) or not row[field].strip() for field in fields):
+                raise DatabaseSchemaError("schema_invalid", "Story metadata has missing required values.")
 
     @classmethod
     def _create_current(cls, connection: sqlite3.Connection) -> None:
@@ -687,8 +713,30 @@ def _migrate_v3_to_v4(connection: sqlite3.Connection) -> None:
     connection.execute(V4_INDEX_SQL)
 
 
+def _migrate_v4_to_v5(connection: sqlite3.Connection) -> None:
+    # Preserve old vectors, but absence of a manifest requires an explicit rebuild.
+    _execute_sql_statements(connection, INDEX_MANIFEST_SCHEMA)
+    connection.execute("DELETE FROM semantic_index_manifest")
+
+
+class ReadOnlyDatabase(Database):
+    """Inspection adapter: never create a database, migrate it, or write to it."""
+
+    def initialize(self) -> None:
+        status = self.schema_status()
+        if status["schema_version"] != CURRENT_SCHEMA_VERSION:
+            raise DatabaseSchemaError("schema_incompatible", "Inspection requires a current schema.")
+
+    def connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only=ON")
+        return connection
+
+
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: _migrate_v1_to_v2,
     2: _migrate_v2_to_v3,
     3: _migrate_v3_to_v4,
+    4: _migrate_v4_to_v5,
 }

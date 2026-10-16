@@ -2,6 +2,7 @@ import os
 import re
 import sqlite3
 import uuid
+import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,11 +57,69 @@ def _now_text() -> str:
 class ProjectRegistry:
     """Safely maps generated project IDs to isolated story databases."""
 
-    def __init__(self, root: str | Path) -> None:
+    def __init__(self, root: str | Path, *, read_only: bool = False) -> None:
         self.root = Path(root).resolve()
         self.stories_directory = self.root / "stories"
         self.registry_path = self.root / "project_registry.db"
-        self._initialize()
+        self.read_only = read_only
+        if not read_only:
+            self._initialize()
+
+    def selected_project_id(self) -> str | None:
+        with self._connect() as connection:
+            return self._selected_id(connection)
+
+    def register_restored_project(self, validated_database: Path, display_name: str, validate):
+        """Admin restore publication: fresh generated identity, never auto-select.
+
+        Caller has validated a staged native database. The final-path callback
+        validates health/index binding before the registry entry is committed.
+        """
+        name = self._display_name(display_name)
+        timestamp = _now_text()
+        target = None
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            candidate = name
+            for attempt in range(1000):
+                if not connection.execute("SELECT 1 FROM story_projects WHERE display_name=? COLLATE NOCASE", (candidate,)).fetchone():
+                    break
+                suffix = " (Imported)" if attempt == 0 else f" (Imported {attempt + 1})"
+                candidate = name[:MAX_DISPLAY_NAME_CHARACTERS - len(suffix)] + suffix
+            else:
+                raise ProjectRegistryError("project_name_conflict", "A duplicate-safe project name could not be allocated.")
+            try:
+                for _ in range(10):
+                    identifier = "story_" + uuid.uuid4().hex[:24]
+                    target_candidate = self._safe_database_path(identifier + ".db")
+                    try:
+                        destination = target_candidate.open("xb")
+                    except FileExistsError:
+                        continue
+                    target = target_candidate
+                    with destination, Path(validated_database).open("rb") as source:
+                        shutil.copyfileobj(source, destination)
+                        destination.flush()
+                        os.fsync(destination.fileno())
+                    os.chmod(target, 0o600)
+                    break
+                else:
+                    raise ProjectRegistryError("project_id_generation_failed", "A unique project ID could not be allocated.")
+                details = validate(target)
+                connection.execute("""INSERT INTO story_projects
+                    (project_id,display_name,database_filename,created_at,updated_at) VALUES(?,?,?,?,?)""",
+                    (identifier, candidate, identifier + ".db", timestamp, timestamp))
+                row = connection.execute("SELECT * FROM story_projects WHERE project_id=?", (identifier,)).fetchone()
+                published = self._public_project(self._project(row), selected=False)
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                if target is not None:
+                    target.unlink(missing_ok=True)
+                    for suffix in ("-wal", "-shm", "-journal"):
+                        target.with_name(target.name + suffix).unlink(missing_ok=True)
+                raise
+        return {"project": published, **details}
 
     def _initialize(self) -> None:
         self.stories_directory.mkdir(parents=True, exist_ok=True)
@@ -445,6 +504,13 @@ class ProjectRegistry:
         )
 
     def _connect(self) -> sqlite3.Connection:
+        if self.read_only:
+            if not self.registry_path.is_file():
+                raise ProjectRegistryError("project_registry_missing", "No story project registry exists.")
+            connection = sqlite3.connect(f"{self.registry_path.as_uri()}?mode=ro", uri=True)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            return connection
         connection = sqlite3.connect(self.registry_path)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")

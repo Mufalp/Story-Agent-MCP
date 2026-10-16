@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from dataclasses import asdict, is_dataclass
@@ -9,10 +10,14 @@ from typing import Any
 
 from database import Database, DatabaseSchemaError
 from services import (
+    StoryBackupService,
+    BackupError,
+    DiagnosticsService,
     FastEmbedder,
     InitialLoreEntry,
     InitialStoryEvent,
     NewStorySetup,
+    ProjectRegistry,
     RetrievalService,
     StoryService,
     StoryWorkspaceService,
@@ -110,6 +115,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("init", help="guided setup for a new story database")
     commands.add_parser("status", help="show canonical and draft status")
+    backup = commands.add_parser("backup-create", help="create a native ZIP backup without overwriting files")
+    backup.add_argument("output", type=Path)
+    backup.add_argument("--project-id")
+    restore = commands.add_parser("import-backup", help="restore a native backup as a new unselected project")
+    restore.add_argument("archive", type=Path)
+    restore.add_argument("--rebuild-index", action="store_true", help="explicitly rebuild using the cached local embedding model")
+    restore.add_argument("--json", action="store_true")
+    doctor = commands.add_parser("doctor", help="read-only project health, without repair or migration")
+    doctor.add_argument("--project-id")
+    doctor.add_argument("--deep", action="store_true", help="also validate snapshots and full derived index integrity")
+    doctor.add_argument("--json", action="store_true", help="machine-readable health result")
     commands.add_parser(
         "schema-status", help="inspect schema version without migrating the database"
     )
@@ -183,13 +199,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     rebuild_index = commands.add_parser("search-index-rebuild")
     rebuild_index.add_argument("--model", default=DEFAULT_EMBEDDING_MODEL)
+    rebuild_index.add_argument("--project-id", help="rebuild only this registered project, without switching it")
     rebuild_index.add_argument(
         "--allow-model-download",
         action="store_true",
         help="allow the local embedding model to be downloaded if absent",
     )
 
-    commands.add_parser("search-index-status")
+    index_status = commands.add_parser("search-index-status")
+    index_status.add_argument("--project-id", help="inspect only this registered project")
 
     semantic_search = commands.add_parser("semantic-search")
     semantic_search.add_argument("query")
@@ -205,6 +223,49 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
+    if args.command in ("backup-create", "import-backup"):
+        root = os.environ.get("STORY_AGENT_PROJECTS_DIR", str(Path(__file__).resolve().parent / "data" / "projects"))
+        backups = StoryBackupService(root)
+        try:
+            if args.command == "backup-create":
+                _print(backups.create_backup(args.output, args.project_id))
+            else:
+                result = backups.import_backup(args.archive, rebuild_index=args.rebuild_index)
+                if args.json:
+                    _print(result)
+                else:
+                    print("Story backup imported")
+                    for label, value in (("Project ID", result["project"]["project_id"]),
+                        ("Display name", result["project"]["display_name"]), ("Story title", result["story_title"]),
+                        ("Chapters", result["chapters_imported"]), ("Drafts restored", result["drafts_restored"]),
+                        ("Versions restored", result["versions_restored"]), ("Migration performed", result["migration_performed"]),
+                        ("Semantic index", result["semantic_index_status"]), ("Health", result["health_status"])):
+                        print(f"{label}: {value}")
+                    print("Selection unchanged. Select the imported project explicitly to continue.")
+            return 0
+        except BackupError as exc:
+            _print({"ok": False, "error": {"code": exc.code, "message": str(exc)}})
+            return 2
+        except OSError:
+            _print({"ok": False, "error": {"code": "backup_io_error", "message": "Backup file cannot be accessed or already exists; no overwrite was performed."}})
+            return 2
+    if args.command == "doctor":
+        from services.diagnostics_service import format_health
+        if "--database" in sys.argv and args.project_id is None:
+            diagnostics = DiagnosticsService(database_path=args.database)
+        else:
+            root = os.environ.get("STORY_AGENT_PROJECTS_DIR", str(Path(__file__).resolve().parent / "data" / "projects"))
+            diagnostics = DiagnosticsService(root)
+        result = diagnostics.get_project_health(args.project_id, deep=args.deep)
+        if args.json:
+            _print(result)
+        else:
+            print(format_health(result))
+        return 2 if result["overall_status"] == "invalid" else (1 if not result["safe_to_continue"] else 0)
+    if getattr(args, "project_id", None):
+        registry = ProjectRegistry(os.environ.get("STORY_AGENT_PROJECTS_DIR", str(
+            Path(__file__).resolve().parent / "data" / "projects")))
+        args.database = registry.registered_database_path(args.project_id)
 
     if args.command == "schema-status":
         _print(Database(args.database).schema_status())
@@ -297,7 +358,7 @@ def main() -> int:
 def cli() -> int:
     try:
         return main()
-    except (ValueError, LookupError, sqlite3.IntegrityError, DatabaseSchemaError) as exc:
+    except (ValueError, LookupError, RuntimeError, sqlite3.IntegrityError, DatabaseSchemaError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

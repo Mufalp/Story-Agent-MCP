@@ -3,6 +3,8 @@ from .proposal_service import ProposalService, StoryChangeProposal
 from .project_service import ProjectRegistry, ProjectRegistryError, StoryProject
 from .retrieval_service import FastEmbedder, RetrievalService
 from .story_service import StoryService
+from .diagnostics_service import DiagnosticsService
+from .backup_service import StoryBackupService, BackupError
 from .workflow_service import (
     InitialLoreEntry,
     InitialStoryEvent,
@@ -18,6 +20,9 @@ from .workflow_service import (
 )
 
 __all__ = [
+    "StoryBackupService",
+    "BackupError",
+    "DiagnosticsService",
     "ContinuityService",
     "ProposalService",
     "ProjectRegistry",

@@ -22,3 +22,8 @@ py-modules = ["database", "main", "mcp_server", "models"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+addopts = "-m 'not long_story'"
+markers = [
+    "long_story: deterministic long-story correctness and integration regressions",
+    "local_embedding: optional retrieval check with an already cached local embedding model",
+]

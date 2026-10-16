@@ -560,11 +560,171 @@ Run service/application and MCP transport tests separately:
 .venv/bin/python -m pytest -q tests/test_mcp_transport.py
 ```
 
+Run the long-story correctness suite explicitly:
+
+```bash
+.venv/bin/python -m pytest -q -m long_story
+# Explicitly exclude the optional real-model check
+.venv/bin/python -m pytest -q -m 'long_story and not local_embedding'
+```
+
+Normal runs exclude `long_story`. Its fixed 5-, 50-, and 120-chapter fixtures are
+generated once per test session, with a separate SQLite copy for each test.
+The suite covers old character/event retrieval, relationship history, bounded
+scene context, draft recreation, commit/undo/recommit, restarts, two large
+isolated projects, migrations, and broken-reference detection. The terminal
+summary records fixture counts. Deterministic concept vectors check search
+contracts. The cached FastEmbed check is opt-in with
+`STORY_AGENT_TEST_LOCAL_EMBEDDINGS=1` and skips if its model is unavailable;
+it requires additional memory and never downloads a model. Document embeddings
+use batches of 32 rather than FastEmbed's default 256 to bound inference memory.
+Canon-revision
+compare-and-set writes are not implemented, so that capability is explicitly
+skipped; draft revision conflicts and stale semantic indexes are tested.
+
+Starting a discarded draft again, or starting an undone chapter again, clears
+the prior draft proposals and continues the draft revision counter. Accepted
+canon must be reviewed again before recommit. Opening a database detects invalid
+canonical references or required story metadata; semantic search reports an
+invalid index if its chunks contain missing sources or invalid vector shapes.
+
 Coverage includes initialization and rollback, canonical services, autosave,
 atomic commit, proposals, continuity, semantic retrieval, resources, prompts,
 project isolation, persistent selection, and MCP transport discovery.
 
 ## Data safety
+
+### Native ZIP backup and restore
+
+Backup/import are local CLI operations, not MCP file-path tools:
+
+```bash
+story-agent backup-create moon-gate.zip
+story-agent backup-create moon-gate.zip --project-id STORY_PROJECT_ID
+story-agent import-backup moon-gate.zip
+story-agent import-backup moon-gate.zip --json
+# Optional synchronous rebuild using the already-cached local embedding model:
+story-agent import-backup moon-gate.zip --rebuild-index
+```
+
+The registry root follows `STORY_AGENT_PROJECTS_DIR`, as with MCP. Export uses
+the selected project unless an ID is given, and refuses an existing output file.
+The ZIP v1 format contains exactly `manifest.json` and `story.sqlite`. The manifest
+records container/schema versions separately, original project ID, display name,
+title, creation time, component flags, optional application version, and the
+database's SHA-256 checksum. Drafts (including pending changes), canon revision,
+and commit/undo history are included. Vectors are deliberately omitted. Backups
+contain private story/draft content; do not commit them to a public repository.
+
+Import validates archive names, duplicates, links, compression/size limits,
+manifest, checksum, native schema objects, canonical references, drafts, and
+historical snapshots. Only the fixed database member is written to a controlled
+temporary directory; arbitrary ZIP paths are never extracted. Limits are 512 MiB
+for the database/archive (plus a 64 KiB manifest) and a 1000:1 compression ratio.
+Custom database views, virtual tables, and non-native triggers are unsupported.
+Checksums detect damage, not authenticity: restore only backups you trust.
+
+Older supported databases migrate on the temporary copy. Newer schemas or
+container versions are rejected. Registration happens only after validation,
+using a fresh generated project ID and a duplicate-safe name such as
+`Moon Gate (Imported)`. Existing databases and selection are untouched, even if
+index rebuilding or final validation fails. After import, explicitly select
+the returned ID in chat. Canon revision is preserved, not reset. Imported draft
+text remains non-canonical, and compatible version history retains undo support.
+If component flags indicate omitted drafts/history, their corresponding tables
+must be empty; no missing history or structured canon is fabricated.
+
+Rebuilding is off by default: missing retrieval is a nonfatal health warning.
+Use the normal index rebuild command afterward, or request `--rebuild-index`.
+No model download or hidden API call occurs. A requested rebuild failure rejects
+the import; retry without it to restore canon first. Normal failures clean up the
+unpublished project copy; a hard crash may leave an unregistered managed file,
+but never selects it or overwrites another project. This phase does not support
+Markdown, TXT, EPUB, or arbitrary novel-to-canon extraction.
+
+### Project health / doctor
+
+In chat, ask for project health. The read-only MCP tool
+`get_project_health(project_id=None)` inspects the selected story or one
+registered project without switching it. It reports schema, canon revision and
+references, active draft metadata, semantic index health, and undo availability.
+An active draft is normal and does not lower health.
+
+```bash
+story-agent doctor
+story-agent doctor --project-id STORY_PROJECT_ID
+story-agent doctor --json
+story-agent doctor --deep
+# Explicit single-database developer fallback:
+story-agent --database data/my-story.db doctor
+```
+
+Statuses: `healthy` means the checked metadata is consistent; `warning` covers
+missing optional retrieval, empty setup, or migration needed; `degraded` covers
+stale/invalid retrieval or recoverable draft/version problems; `invalid` covers
+incompatible/unreadable canon or broken canonical references. Results contain
+machine-readable codes and recommended actions. `safe_to_continue` is false for
+core corruption, incompatible schema, missing selection, and pending migration;
+it is not canon approval or a guarantee about uninspected prose.
+
+Standard checks use read-only metadata/count/reference queries. They do not load
+chapter bodies, vectors, full snapshots, or an embedding model. Snapshot checks
+are explicitly `header_only`; index checks are `metadata`. `--deep` additionally
+checks SQLite integrity, the latest available undo snapshot's shape/references,
+and full index checksums and source contents. Neither mode repairs, migrates,
+rebuilds, creates a registry/database, or changes selection. Diagnostics target
+one project; they do not sweep every registered project or validate every
+historical snapshot. An older schema is reported without migrating it.
+
+### Semantic index recovery
+
+The semantic index is disposable derived data in each story's SQLite database.
+Canonical tables, drafts, and undo snapshots do not depend on it. Schema v5 adds
+an index manifest: registered project ID (or no binding for standalone admin
+databases), schema/index/chunking versions, source count, source and vector
+digests, build completion, timestamps, and indexed canon revision. Model,
+dimension, chunk count, and text-change revision remain in index state.
+
+`search-index-status` reports `health`: `fresh`, `missing`, `stale`, `building`,
+or `invalid`, plus `rebuild_required`. Legacy `state` values `ready` and
+`unbuilt` remain for compatibility. Missing/stale/invalid search returns
+`ok: false`, a `semantic_index_*` error, and no results. Reads never rebuild
+automatically or download a model.
+
+Rebuild a registered project without changing the selected project:
+
+```bash
+.venv/bin/story-agent search-index-status --project-id STORY_PROJECT_ID
+.venv/bin/story-agent search-index-rebuild --project-id STORY_PROJECT_ID
+```
+
+Replace `STORY_PROJECT_ID` with an ID returned by `list_story_projects`.
+The existing `--database` admin option also remains available. Use `--model`
+on rebuild to change models; `--allow-model-download` is an explicit opt-in.
+
+Rebuilds stage batches of 32 embeddings in temporary SQLite storage. They
+validate dimensions, finite vectors, counts, and digests before replacing all
+cache tables and metadata in one transaction. Failure preserves the old cache;
+concurrent canon changes reject promotion. Search checks source mappings,
+checksums, configuration, and canonical chunk content before returning results.
+An old valid cache stays available during staging; partial staging data is
+never published. Temporary build storage is removed on normal success/failure;
+a process crash may leave unused temporary files, never promoted results.
+
+Canon writes make the index stale; undo removes vectors; draft rewrites do not
+invalidate it. Schema v5 migration requires rebuilding older indexes without
+changing canon. Project deletion removes its database and index together.
+Copying/importing a database into a different registered project requires a
+rebuild. There is currently no product import command. Removing all three
+`semantic_*` cache tables is recoverable through rebuild; corruption of the
+entire SQLite file still requires normal database backup recovery.
+
+Recovery tests use deterministic test vectors, not a real model quality claim:
+
+```bash
+.venv/bin/python -m pytest -q tests/test_index_recovery.py
+.venv/bin/python -m pytest -q -m long_story
+```
 
 Story databases record their schema version with SQLite `PRAGMA user_version`.
 New databases start at the current version. Existing, recognized story-agent

@@ -357,23 +357,12 @@ class StoryWorkspaceService:
             connection.execute("BEGIN IMMEDIATE")
             row = self._active_draft_row(connection)
             if row is None:
-                self._ensure_chapter_available(connection, chapter_number)
-                cursor = connection.execute(
-                    """INSERT INTO draft_chapters
-                       (chapter_number, title, content, summary_so_far, status,
-                        created_at, updated_at)
-                       VALUES (?, ?, ?, ?, 'in_progress', ?, ?)""",
-                    (
-                        chapter_number,
-                        cleaned_title,
-                        content,
-                        cleaned_summary,
-                        timestamp,
-                        timestamp,
-                    ),
+                draft_id = self._start_draft(
+                    connection, chapter_number, cleaned_title, content,
+                    cleaned_summary, timestamp,
                 )
                 row = connection.execute(
-                    "SELECT * FROM draft_chapters WHERE id = ?", (cursor.lastrowid,)
+                    "SELECT * FROM draft_chapters WHERE id = ?", (draft_id,)
                 ).fetchone()
             else:
                 self._require_editable_draft(row, chapter_number)
@@ -424,23 +413,10 @@ class StoryWorkspaceService:
             connection.execute("BEGIN IMMEDIATE")
             row = self._active_draft_row(connection)
             if row is None:
-                self._ensure_chapter_available(connection, chapter_number)
-                new_content = content_chunk
-                cursor = connection.execute(
-                    """INSERT INTO draft_chapters
-                       (chapter_number, title, content, summary_so_far, status,
-                        created_at, updated_at)
-                       VALUES (?, ?, ?, ?, 'in_progress', ?, ?)""",
-                    (
-                        chapter_number,
-                        cleaned_title,
-                        new_content,
-                        cleaned_summary or "",
-                        timestamp,
-                        timestamp,
-                    ),
+                draft_id = self._start_draft(
+                    connection, chapter_number, cleaned_title, content_chunk,
+                    cleaned_summary or "", timestamp,
                 )
-                draft_id = int(cursor.lastrowid)
             else:
                 self._require_editable_draft(row, chapter_number)
                 prior = str(row["content"])
@@ -1325,21 +1301,41 @@ class StoryWorkspaceService:
         ).fetchone()
 
     @staticmethod
-    def _ensure_chapter_available(
-        connection: sqlite3.Connection, chapter_number: int
-    ) -> None:
+    def _start_draft(
+        connection: sqlite3.Connection, chapter_number: int, title: str,
+        content: str, summary: str, timestamp: str,
+    ) -> int:
+        """Restart an archived slot only when its chapter is not canonical.
+
+        Revisions continue increasing so a read of the previous draft cannot
+        overwrite the new one. Old proposals need a fresh explicit review.
+        """
         if connection.execute(
             "SELECT 1 FROM chapters WHERE number = ?", (chapter_number,)
         ).fetchone():
             raise ValueError(f"canonical chapter {chapter_number} already exists")
         prior_draft = connection.execute(
-            "SELECT status FROM draft_chapters WHERE chapter_number = ?",
+            "SELECT id, status FROM draft_chapters WHERE chapter_number = ?",
             (chapter_number,),
         ).fetchone()
         if prior_draft is not None:
-            raise ValueError(
-                f"chapter {chapter_number} already has a {prior_draft['status']} draft"
+            if prior_draft["status"] not in ("discarded", "committed"):
+                raise ValueError(f"chapter {chapter_number} already has an active draft")
+            connection.execute("DELETE FROM pending_story_changes WHERE draft_id = ?", (prior_draft["id"],))
+            connection.execute(
+                """UPDATE draft_chapters SET title=?, content=?, summary_so_far=?,
+                   revision=revision+1, status='in_progress', canonical_chapter_id=NULL,
+                   committed_at=NULL, created_at=?, updated_at=? WHERE id=?""",
+                (title, content, summary, timestamp, timestamp, prior_draft["id"]),
             )
+            return int(prior_draft["id"])
+        cursor = connection.execute(
+            """INSERT INTO draft_chapters
+               (chapter_number, title, content, summary_so_far, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'in_progress', ?, ?)""",
+            (chapter_number, title, content, summary, timestamp, timestamp),
+        )
+        return int(cursor.lastrowid)
 
     @staticmethod
     def _require_editable_draft(row: sqlite3.Row, chapter_number: int) -> None:

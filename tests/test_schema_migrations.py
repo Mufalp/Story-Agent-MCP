@@ -140,7 +140,7 @@ def test_legacy_database_migrates_in_order_and_preserves_core_story(tmp_path, mo
     assert database.schema_status()["migration_required"] is True
     story = StoryService(database)
 
-    assert seen == [1, 2, 3]
+    assert seen == list(range(1, CURRENT_SCHEMA_VERSION))
     assert _version(path) == CURRENT_SCHEMA_VERSION
     assert StoryWorkspaceService(story).get_metadata().title == "Legacy Harbor"
     mara = story.get_character_by_name("Mara")
@@ -155,7 +155,7 @@ def test_legacy_database_migrates_in_order_and_preserves_core_story(tmp_path, mo
     # A restart does not replay migrations or make another backup.
     backup_count = len(list(tmp_path.glob("*.bak")))
     StoryService(Database(path))
-    assert seen == [1, 2, 3]
+    assert seen == list(range(1, CURRENT_SCHEMA_VERSION))
     assert len(list(tmp_path.glob("*.bak"))) == backup_count
 
 
@@ -174,7 +174,7 @@ def test_explicit_v1_database_runs_each_forward_step(tmp_path, monkeypatch):
         monkeypatch.setitem(MIGRATIONS, source, tracked)
 
     story = StoryService(Database(path))
-    assert seen == [1, 2, 3]
+    assert seen == list(range(1, CURRENT_SCHEMA_VERSION))
     assert _version(path) == CURRENT_SCHEMA_VERSION
     assert story.get_chapter_by_number(1).content == "Mara reaches the harbor."
     assert list(tmp_path.glob("v1-story.db.schema-v1.*.bak"))

@@ -618,7 +618,8 @@ def test_semantic_search_result_reports_unbuilt_index_without_downloading(
 
     result = semantic_search_story_result(service, "arrival at the coast")
 
-    assert result["ok"] is True
+    assert result["ok"] is False
+    assert result["error"]["code"] == "semantic_index_missing"
     assert result["index"]["state"] == "unbuilt"
     assert result["results"] == []
     assert "rebuilt" in result["warning"]
