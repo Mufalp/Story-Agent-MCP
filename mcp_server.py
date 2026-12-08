@@ -14,6 +14,8 @@ from pydantic import Field
 from database import Database, DatabaseSchemaError
 from models import Chapter
 from services import (
+    ReaderExportService,
+    ExportError,
     DiagnosticsService,
     ContinuityService,
     FastEmbedder,
@@ -2250,6 +2252,43 @@ def get_project_health(project_id: str | None = None) -> dict[str, object]:
     if project_id is not None or os.getenv("STORY_AGENT_PROJECTS_DIR") or (root / "project_registry.db").exists():
         return DiagnosticsService(root).get_project_health(project_id)
     return DiagnosticsService(database_path=_database_path()).get_project_health()
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+def export_story(
+    format: Literal["epub", "txt"] = "epub",
+    project_id: str | None = None,
+    profile: Literal["reader", "plain", "preview"] = "reader",
+    author: str = "",
+    include_draft: bool = False,
+    include_toc: bool = True,
+    include_chapter_numbers: bool = True,
+    include_chapter_titles: bool = True,
+) -> dict[str, object]:
+    """Create a reader EPUB/TXT from canon; never commit, migrate or change SQLite.
+
+    Drafts require profile='preview' and include_draft=True and are labeled DRAFT.
+    Files are created only in controlled export storage, not arbitrary paths.
+    Returns a bounded file resource URI. No cover is generated or added by MCP;
+    a user-selected local cover can be supplied through the CLI instead.
+    The write annotation describes creating an export file, NOT changing canon.
+    """
+    try:
+        return ReaderExportService(_projects_directory()).export_story(format,
+            project_id=project_id, profile=profile, author=author, include_draft=include_draft,
+            include_toc=include_toc, include_chapter_numbers=include_chapter_numbers,
+            include_chapter_titles=include_chapter_titles)
+    except (ExportError, DatabaseSchemaError, ProjectRegistryError) as exc:
+        return {"ok": False, "error": {"code": exc.code, "message": str(exc)}}
+    except (OSError, sqlite3.Error):
+        return {"ok": False, "error": {"code": "export_unavailable", "message": "Project or export storage is unavailable."}}
+
+
+@server.resource("story://exports/{project_id}/{filename}", name="reader_export",
+                 description="Generated reader EPUB/TXT bytes, at most 64 MiB. Registered project IDs and safe filenames only.",
+                 mime_type="application/octet-stream")
+def reader_export_resource(project_id: str, filename: str) -> bytes:
+    return ReaderExportService(_projects_directory()).read_export(project_id, unquote(filename))
 
 
 if __name__ == "__main__":

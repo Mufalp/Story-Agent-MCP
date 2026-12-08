@@ -5,6 +5,7 @@ from .retrieval_service import FastEmbedder, RetrievalService
 from .story_service import StoryService
 from .diagnostics_service import DiagnosticsService
 from .backup_service import StoryBackupService, BackupError
+from .export_service import ReaderExportService, BookExportModel, ExportError
 from .workflow_service import (
     InitialLoreEntry,
     InitialStoryEvent,
@@ -20,6 +21,9 @@ from .workflow_service import (
 )
 
 __all__ = [
+    "ReaderExportService",
+    "BookExportModel",
+    "ExportError",
     "StoryBackupService",
     "BackupError",
     "DiagnosticsService",

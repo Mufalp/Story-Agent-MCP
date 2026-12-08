@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "story-agent": {
+      "type": "stdio",
+      "command": "/absolute/path/to/story-agent/.venv/bin/python",
+      "args": ["/absolute/path/to/story-agent/mcp_server.py"],
+      "env": {
+        "STORY_AGENT_PROJECTS_DIR": "/absolute/path/to/story-agent/data/projects"
+      }
+    }
+  }
+}

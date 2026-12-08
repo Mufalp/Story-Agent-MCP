@@ -76,6 +76,7 @@ def test_stdio_server_exposes_and_runs_controlled_story_tools(tmp_path) -> None:
                     "delete_story_project",
                     "get_current_story_project",
                     "get_project_health",
+                    "export_story",
                 ]
                 assert all(
                     "read-only" in tool.description.lower()
@@ -143,6 +144,7 @@ def test_stdio_server_exposes_and_runs_controlled_story_tools(tmp_path) -> None:
                 ] == [
                     "story://chapter/{number}",
                     "story://character/{name}",
+                    "story://exports/{project_id}/{filename}",
                 ]
                 prompts = await session.list_prompts()
                 assert [prompt.name for prompt in prompts.prompts] == [

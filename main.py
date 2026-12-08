@@ -10,6 +10,8 @@ from typing import Any
 
 from database import Database, DatabaseSchemaError
 from services import (
+    ReaderExportService,
+    ExportError,
     StoryBackupService,
     BackupError,
     DiagnosticsService,
@@ -115,6 +117,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("init", help="guided setup for a new story database")
     commands.add_parser("status", help="show canonical and draft status")
+    reader = commands.add_parser("export", help="export committed chapters as EPUB or UTF-8 TXT (not a backup)")
+    reader.add_argument("format", choices=["epub", "txt"])
+    reader.add_argument("--project-id")
+    reader.add_argument("--author", default="")
+    reader.add_argument("--profile", choices=["reader", "plain", "preview"], default="reader")
+    reader.add_argument("--include-draft", action="store_true", help="requires --profile preview")
+    reader.add_argument("--cover", type=Path, help="local PNG/JPEG, EPUB only")
+    reader.add_argument("--no-toc", action="store_true", help="omit visible TOC; EPUB navigation remains available")
+    reader.add_argument("--no-chapter-numbers", action="store_true")
+    reader.add_argument("--no-chapter-titles", action="store_true")
     backup = commands.add_parser("backup-create", help="create a native ZIP backup without overwriting files")
     backup.add_argument("output", type=Path)
     backup.add_argument("--project-id")
@@ -223,6 +235,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
+    if args.command == "export":
+        root = os.environ.get("STORY_AGENT_PROJECTS_DIR", str(Path(__file__).resolve().parent / "data" / "projects"))
+        try:
+            result = ReaderExportService(root).export_story(args.format, project_id=args.project_id,
+                profile=args.profile, author=args.author, include_draft=args.include_draft,
+                include_toc=not args.no_toc, include_chapter_numbers=not args.no_chapter_numbers,
+                include_chapter_titles=not args.no_chapter_titles, cover_path=args.cover)
+            _print(result)
+            return 0
+        except (ExportError, DatabaseSchemaError, ValueError) as exc:
+            _print({"ok": False, "error": {"code": getattr(exc, "code", "export_failed"), "message": str(exc)}})
+            return 2
+        except (OSError, sqlite3.Error):
+            _print({"ok": False, "error": {"code": "export_unavailable", "message": "Project or export storage is unavailable."}})
+            return 2
     if args.command in ("backup-create", "import-backup"):
         root = os.environ.get("STORY_AGENT_PROJECTS_DIR", str(Path(__file__).resolve().parent / "data" / "projects"))
         backups = StoryBackupService(root)

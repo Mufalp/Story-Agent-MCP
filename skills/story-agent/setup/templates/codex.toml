@@ -1,0 +1,6 @@
+[mcp_servers.story-agent]
+command = "/absolute/path/to/story-agent/.venv/bin/python"
+args = ["/absolute/path/to/story-agent/mcp_server.py"]
+
+[mcp_servers.story-agent.env]
+STORY_AGENT_PROJECTS_DIR = "/absolute/path/to/story-agent/data/projects"

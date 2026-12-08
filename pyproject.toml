@@ -7,7 +7,7 @@ name = "story-agent"
 version = "0.1.0"
 description = "Deterministic application core for a story-writing learning project"
 requires-python = ">=3.11"
-dependencies = ["fastembed>=0.8,<0.9", "mcp==1.26.0"]
+dependencies = ["fastembed>=0.8,<0.9", "mcp==1.26.0", "pypub3==2.0.9", "Jinja2>=3.1.6,<4", "Pillow>=10.4,<13"]
 
 [project.scripts]
 story-agent = "main:cli"
@@ -18,6 +18,9 @@ dev = ["pytest>=8.0"]
 [tool.setuptools]
 packages = ["services"]
 py-modules = ["database", "main", "mcp_server", "models"]
+
+[tool.setuptools.package-data]
+services = ["export_templates/*.j2"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

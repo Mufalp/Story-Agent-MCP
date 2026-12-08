@@ -94,25 +94,15 @@ The entry point is `mcp_server.py`. Two environment variables control storage:
 - `STORY_AGENT_DATABASE` is the legacy single-database fallback when no
   managed project is selected.
 
-### Codex configuration
+### Install the official Story-Agent skill
 
-Add this to `~/.codex/config.toml`:
+Copy the complete [`skills/story-agent`](skills/story-agent) directory from this repository, or extract the directory from [`story-agent.zip`](dist/story-agent.zip). The skill requires the separately installed local Story-Agent MCP server. Follow the guide for your client to place the skill, configure stdio, and verify the connection.
 
-```toml
-[mcp_servers.story-agent]
-command = "/absolute/path/to/story-agent/.venv/bin/python"
-args = ["/absolute/path/to/story-agent/mcp_server.py"]
-default_tools_approval_mode = "approve"
+- [Codex](skills/story-agent/setup/codex.md)
+- [Claude Code](skills/story-agent/setup/claude-code.md)
+- [Cursor](skills/story-agent/setup/cursor.md)
 
-[mcp_servers.story-agent.env]
-STORY_AGENT_PROJECTS_DIR = "/absolute/path/to/story-agent/data/projects"
-STORY_AGENT_DATABASE = "/absolute/path/to/story-agent/data/story_agent.db"
-```
-
-Replace `/absolute/path/to/story-agent` with the repository's location on your
-machine, then restart the MCP session. For MCP Inspector and second-client
-setup, see
-[docs/mcp-clients.md](docs/mcp-clients.md).
+After connecting, ask “Let's start a new story” or “Continue my current chapter.” See [MCP client connections](docs/mcp-clients.md) for MCP Inspector use, or [distribution and validation](docs/skill-distribution.md) to rebuild the skill archive.
 
 ## Normal use: chat first
 
@@ -204,7 +194,8 @@ The intended flow is:
 5. Ask the user to accept or reject each proposal.
 6. Mark the draft ready.
 7. Commit the chapter and accepted changes in one transaction.
-8. Read canonical state back to verify it.
+8. Inspect the returned commit receipt. Read back canon if the result was
+   ambiguous or when following the optional `write_next_chapter` MCP prompt.
 
 A commit rolls back on failure. It cannot proceed until continuity is reviewed
 and every pending change has an explicit decision.
@@ -715,7 +706,7 @@ Canon writes make the index stale; undo removes vectors; draft rewrites do not
 invalidate it. Schema v5 migration requires rebuilding older indexes without
 changing canon. Project deletion removes its database and index together.
 Copying/importing a database into a different registered project requires a
-rebuild. There is currently no product import command. Removing all three
+rebuild. The CLI `import-backup` command restores native backups. Removing all three
 `semantic_*` cache tables is recoverable through rebuild; corruption of the
 entire SQLite file still requires normal database backup recovery.
 
@@ -791,6 +782,52 @@ download.
 Confirm that the draft is ready, continuity was reviewed, every pending change
 was accepted or rejected, and referenced canonical entities are valid. A failed
 commit should leave the draft and canon unchanged.
+
+## Reader exports: EPUB and TXT
+
+Reader exports contain committed chapter text, not backend state. Use ZIP
+backups for project recovery; EPUB/TXT files cannot restore structured canon.
+
+In chat, ask “Export this story as EPUB” or “Export a TXT copy.” The controlled
+`export_story` MCP tool returns a filename and a `story://exports/...` binary
+resource reference. Resource-capable clients can retrieve the file; how they
+offer downloads depends on the client. No arbitrary output paths are accepted.
+
+```bash
+story-agent export epub --author "Your Name"
+story-agent export txt
+story-agent export epub --project-id STORY_PROJECT_ID --cover cover.png
+story-agent export epub --profile preview --include-draft
+story-agent export txt --no-chapter-numbers --no-chapter-titles
+```
+
+Exports use the selected registered project unless `--project-id` is supplied.
+Files go into `data/projects/exports/<project-id>/` (under
+`STORY_AGENT_PROJECTS_DIR` when configured). Repeated exports get unique
+filenames and never overwrite files. Export does not switch projects, migrate,
+commit, or modify the database. Empty reader exports return `no_chapters`.
+For an older schema, select/open the project normally first to apply the existing
+schema migrations; export itself refuses incompatible schemas.
+
+Default reader/plain profiles exclude drafts. A preview includes an active
+draft only with `--include-draft`, marks it **DRAFT**, and may export a draft-only
+story. Author is optional and supplied at export time; none is invented.
+EPUB includes the canonical premise as description metadata, title page,
+chapter headings, and an ordered TOC/navigation. TXT uses UTF-8 and LF line
+endings. Existing standalone `***`, `* * *`, `---`, and `___` scene markers
+become consistent separators; no new scene breaks are invented.
+
+EPUB uses MIT-licensed pypub (`pypub3`, the Python 3 fork) locally, without APIs
+or network access. The original `pypub` package is Python-2-only; install the
+project dependencies rather than that package. Our builder uses EPUB 3 templates
+and disables automatic covers and prose-altering HTML cleanup. Optional covers
+are CLI-supplied PNG/JPEG files, at most 10 MiB and 40 megapixels, with original
+aspect ratio preserved. MCP exports have no cover until a safe upload/asset
+selection mechanism exists. `--no-toc` omits the visible TOC from reading order,
+but retains required EPUB navigation. Reader files are limited to 64 MiB.
+Internal facts, relationships, revisions, vectors, IDs, and diagnostics are
+never added. EPUB container/XML/manifest/spine/TOC validation runs offline
+before publication; this is not a substitute for a full EPUBCheck certification.
 
 ## Project layout
 

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <dc:identifier id="book-id">urn:uuid:{{ uid }}</dc:identifier>
+  <dc:title>{{ epub.title }}</dc:title><dc:language>{{ epub.language }}</dc:language>
+  {% if epub.creator %}<dc:creator>{{ epub.creator }}</dc:creator>{% endif %}
+  {% if description %}<dc:description>{{ description }}</dc:description>{% endif %}
+  <meta property="dcterms:modified">{{ modified }}</meta>
+  {% if cover %}<meta name="cover" content="cover-image"/>{% endif %}
+</metadata>
+<manifest>
+  <item id="ncx" href="book.ncx" media-type="application/x-dtbncx+xml"/>
+  <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+  <item id="style" href="styles/reader.css" media-type="text/css"/>
+  <item id="title" href="title.xhtml" media-type="application/xhtml+xml"/>
+  {% if cover %}
+  <item id="cover-image" href="images/{{ cover }}" media-type="{{ 'image/png' if cover.endswith('.png') else 'image/jpeg' }}" properties="cover-image"/>
+  <item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>
+  {% endif %}
+  {% for assignment, chapter in chapters %}<item id="{{ assignment.id }}" href="{{ assignment.link }}" media-type="application/xhtml+xml"/>{% endfor %}
+</manifest>
+<spine toc="ncx">
+  {% if cover %}<itemref idref="cover"/>{% endif %}
+  <itemref idref="title"/>
+  {% if visible_toc %}<itemref idref="nav"/>{% endif %}
+  {% for assignment, chapter in chapters %}<itemref idref="{{ assignment.id }}"/>{% endfor %}
+</spine>
+</package>
