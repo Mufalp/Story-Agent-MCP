@@ -2,14 +2,24 @@ __pycache__/
 .pytest_cache/
 *.py[cod]
 .venv/
-data/*.db
-data/*.db-*
-*.schema-v*.bak
-data/models/
-data/stories/
-data/projects/
-data/index/
-*.egg-info/
+# Local story data, including project databases, indexes, and exports.
+/data/*
+!/data/.gitkeep
+*.db
+*.db-*
 *.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.schema-v*.bak
+
+# Manuscript exports and native story backups.
+*.epub
+*.txt
+*.zip
+!/dist/story-agent.zip
+!/skills/story-agent/LICENSE.txt
+
+*.egg-info/
 :memory:.ses
 .env
